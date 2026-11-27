@@ -178,8 +178,17 @@ def process_video(job_id, input_path, settings):
             message="Analyse du mouvement et du son...",
         )
 
-        def on_progress(message):
-            update_job(job_id, message=message)
+        def on_progress(message=None, percent=None):
+            values = {}
+
+            if message is not None:
+                values["message"] = message
+
+            if percent is not None:
+                values["progress"] = percent
+
+            if values:
+                update_job(job_id, **values)
 
         print(
             f"🎬 [{job_id}] Début de l'analyse vidéo",
@@ -227,6 +236,7 @@ def process_video(job_id, input_path, settings):
             job_id,
             status="completed",
             message="Ton Best Of est prêt !",
+            progress=100,
             preview_url=f"/api/preview/{job_id}",
             download_url=f"/api/download/{job_id}",
         )
@@ -421,6 +431,7 @@ def generate_best_of():
             write_job(job_id, {
                 "status": "queued",
                 "message": "Vidéo reçue. En attente de l'analyse...",
+                "progress": 0,
                 "created_at": time.time(),
                 "updated_at": time.time(),
             })

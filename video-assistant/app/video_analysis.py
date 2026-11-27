@@ -91,7 +91,7 @@ def gray_histogram(gray):
 
 
 # Calcule un score de mouvement pour chaque frame de la vidéo
-def compute_motion_scores(video_path):
+def compute_motion_scores(video_path, progress_callback=None):
     fps, frame_count = read_video_metadata(video_path)
 
     # Vérifie que la vidéo peut bien être ouverte
@@ -118,11 +118,21 @@ def compute_motion_scores(video_path):
     frame_index = 1
     motion_scores = []
 
+    last_percent = -1
+
     for gray in frames:
-        # Affichage périodique de la progression
-        if frame_index % 500 == 0 and frame_count > 0:
-            progress = frame_index / frame_count * 100
-            print(f"Progression : {progress:.1f}%", flush=True)
+        # Progression (signalée à chaque nouveau pourcent)
+        if frame_count > 0:
+            percent = int(frame_index * 100 / frame_count)
+
+            if percent != last_percent:
+                last_percent = percent
+
+                if progress_callback is not None:
+                    progress_callback(frame_index / frame_count)
+
+                if percent % 10 == 0:
+                    print(f"Progression : {percent} %", flush=True)
 
         # Histogramme de la frame courante
         hist = gray_histogram(gray)

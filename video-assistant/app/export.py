@@ -1,5 +1,6 @@
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 from imageio_ffmpeg import get_ffmpeg_exe
@@ -19,6 +20,7 @@ def export_best_of(
     output_name="best_of.mp4",
     fps=30.0,
     has_audio=True,
+    progress_callback=None,
 ):
     """
     Génère un Best Of à partir des segments sélectionnés (en frames).
@@ -64,6 +66,8 @@ def export_best_of(
     command = [
         get_ffmpeg_exe(),
         "-v", "error",
+        "-nostats",
+        "-progress", "pipe:1",  # avancement écrit sur la sortie standard
         "-y",
         "-threads", EXPORT_THREADS,
         "-i", str(video_path),
@@ -88,16 +92,39 @@ def export_best_of(
         str(output_path),
     ]
 
-    result = subprocess.run(
-        command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        errors="replace",
-    )
+    total_seconds = sum(end - start for start, end in segments)
 
-    if result.returncode != 0 or not output_path.is_file():
-        details = (result.stderr or "").strip()[-500:]
+    # Les erreurs vont dans un fichier temporaire : un tube non lu
+    # pourrait se remplir et bloquer ffmpeg.
+    with tempfile.TemporaryFile(mode="w+b") as error_file:
+        process = subprocess.Popen(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=error_file,
+            text=True,
+            errors="replace",
+        )
+
+        # ffmpeg écrit des lignes « clé=valeur », dont out_time_us
+        # (durée déjà encodée, en microsecondes).
+        for line in process.stdout:
+            key, _, value = line.strip().partition("=")
+
+            if (
+                key == "out_time_us"
+                and progress_callback is not None
+                and total_seconds > 0
+                and value.isdigit()
+            ):
+                progress_callback(int(value) / 1_000_000 / total_seconds)
+
+        process.stdout.close()
+        returncode = process.wait()
+
+        error_file.seek(0)
+        details = error_file.read().decode("utf-8", "replace").strip()[-500:]
+
+    if returncode != 0 or not output_path.is_file():
         raise RuntimeError(f"Échec de l'encodage ffmpeg : {details}")
 
     print(f"✅ Best Of exporté : {output_path}", flush=True)

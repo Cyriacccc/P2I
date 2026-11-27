@@ -157,6 +157,7 @@ function setFile(file) {
         "Vidéo prête. Tu peux lancer la génération.";
 
     result.hidden = true;
+    hideProgress();
 
     resultVideo.pause();
     resultVideo.removeAttribute("src");
@@ -180,6 +181,7 @@ function clearFile() {
         "Sélectionne une vidéo pour commencer.";
 
     result.hidden = true;
+    hideProgress();
 
     resultVideo.pause();
     resultVideo.removeAttribute("src");
@@ -262,6 +264,74 @@ function wait(milliseconds) {
 
 
 // --------------------------------------------------
+// JAUGE DE PROGRESSION
+// --------------------------------------------------
+
+const progress = document.getElementById("progress");
+const progressFill = document.getElementById("progress-fill");
+const progressLabel = document.getElementById("progress-label");
+const progressValue = document.getElementById("progress-value");
+
+function setProgress(label, percent) {
+    if (!progress) return;
+
+    const value = Math.max(0, Math.min(100, Math.round(percent || 0)));
+
+    progress.hidden = false;
+    progress.setAttribute("aria-valuenow", String(value));
+    progressFill.style.width = `${value}%`;
+    progressLabel.textContent = label;
+    progressValue.textContent = `${value} %`;
+}
+
+function hideProgress() {
+    if (progress) progress.hidden = true;
+}
+
+
+// Envoyer la vidéo en suivant le pourcentage transféré
+// (fetch ne permet pas de suivre l'envoi, XMLHttpRequest si).
+function uploadWithProgress(url, formData, onProgress) {
+    return new Promise((resolve, reject) => {
+        const request = new XMLHttpRequest();
+
+        request.open("POST", url);
+        request.responseType = "json";
+
+        request.upload.addEventListener("progress", event => {
+            if (event.lengthComputable) {
+                onProgress(event.loaded / event.total * 100);
+            }
+        });
+
+        request.addEventListener("load", () => {
+            const data = request.response;
+
+            if (!data) {
+                reject(new Error(
+                    `Le serveur a renvoyé une réponse invalide (HTTP ${request.status}).`
+                ));
+            } else if (request.status < 200 || request.status >= 300) {
+                reject(new Error(
+                    data.error ||
+                    data.message ||
+                    `Erreur du serveur (HTTP ${request.status}).`
+                ));
+            } else {
+                resolve(data);
+            }
+        });
+
+        request.addEventListener("error", () => {
+            reject(new Error("Impossible d'envoyer la vidéo au serveur."));
+        });
+
+        request.send(formData);
+    });
+}
+
+
+// --------------------------------------------------
 // GÉNÉRATION DU BEST OF EN ARRIÈRE-PLAN
 // --------------------------------------------------
 
@@ -309,12 +379,13 @@ generateButton.addEventListener("click", async () => {
         // ÉTAPE 1 : ENVOYER LA VIDÉO
         // ==================================================
 
-        const response = await fetch("/api/generate", {
-            method: "POST",
-            body: formData
-        });
+        setProgress("Envoi de la vidéo", 0);
 
-        const data = await readJsonResponse(response);
+        const data = await uploadWithProgress(
+            "/api/generate",
+            formData,
+            percent => setProgress("Envoi de la vidéo", percent)
+        );
 
         if (!data.job_id || !data.status_url) {
             throw new Error(
@@ -327,6 +398,8 @@ generateButton.addEventListener("click", async () => {
 
         notice.textContent =
             "Vidéo reçue. Analyse du mouvement et du son...";
+
+        setProgress("Traitement", 0);
 
 
         // ==================================================
@@ -373,6 +446,11 @@ generateButton.addEventListener("click", async () => {
                 throw pollError;
             }
 
+
+            // Mettre à jour la jauge avec l'avancement du serveur
+            if (typeof statusData.progress === "number") {
+                setProgress("Traitement", statusData.progress);
+            }
 
             // La tâche est en attente
             if (statusData.status === "queued") {
@@ -454,6 +532,8 @@ generateButton.addEventListener("click", async () => {
         notice.textContent =
             error.message ||
             "Une erreur est survenue. Réessaie.";
+
+        hideProgress();
 
     } finally {
 

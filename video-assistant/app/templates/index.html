@@ -191,6 +191,25 @@
         <span aria-hidden="true">↗</span>
       </button>
 
+      <div
+        class="progress"
+        id="progress"
+        role="progressbar"
+        aria-valuemin="0"
+        aria-valuemax="100"
+        aria-valuenow="0"
+        aria-labelledby="progress-label"
+        hidden
+      >
+        <div class="progress-header">
+          <span id="progress-label">Traitement</span>
+          <span id="progress-value">0 %</span>
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill" id="progress-fill"></div>
+        </div>
+      </div>
+
       <p class="notice" id="notice" role="status">
         Sélectionne une vidéo pour commencer.
       </p>

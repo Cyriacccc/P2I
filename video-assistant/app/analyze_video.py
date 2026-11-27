@@ -100,21 +100,38 @@ def analyze_video(
     max_bestof_duration=60.0,
     progress_callback=None,
 ):
-    def report(message):
-        print(f"▶️ {message}", flush=True)
+    def report(message=None, percent=None):
+        """Transmet l'étape en cours et l'avancement global (0 à 100 %)."""
+        if message is not None:
+            print(f"▶️ {message}", flush=True)
         if progress_callback is not None:
-            progress_callback(message)
+            progress_callback(message, percent)
 
-    # 1. Analyse vidéo
-    report("Analyse du mouvement...")
-    motion_array, fps, frame_count = compute_motion_scores(video_path)
+    def stage(start, end):
+        """Convertit l'avancement d'une étape (0 à 1) en pourcentage global."""
+        return lambda fraction: report(
+            percent=round(start + (end - start) * min(max(fraction, 0), 1))
+        )
+
+    # 1. Analyse vidéo (0 → 55 %)
+    report("Analyse du mouvement...", 0)
+    motion_array, fps, frame_count = compute_motion_scores(
+        video_path,
+        progress_callback=stage(0, 55),
+    )
 
     if motion_array is None or len(motion_array) == 0:
         raise ValueError("Impossible d'analyser cette vidéo.")
 
     # 2. Analyse audio
-    report("Analyse du son...")
-    audio_array = compute_audio_scores(video_path, fps)
+    # (55 → 65 %)
+    report("Analyse du son...", 55)
+    audio_array = compute_audio_scores(
+        video_path,
+        fps,
+        progress_callback=stage(55, 65),
+        expected_frames=frame_count,
+    )
 
     print("Taille motion_array :", len(motion_array))
     print("Taille audio_array :", len(audio_array))
@@ -235,7 +252,7 @@ def analyze_video(
         print(f"⚠️ Fichiers d'analyse non générés : {error!r}", flush=True)
 
     # 8. Détection des moments forts
-    report("Détection des moments forts...")
+    report("Détection des moments forts...", 70)
     moments, smoothed_motion, dynamic_threshold = detect_highlights(
         combined_array,
         fps,
@@ -276,13 +293,15 @@ def analyze_video(
     )
 
     # 10. Export du Best Of
-    report("Montage et encodage du Best Of...")
+    # (75 → 100 %)
+    report("Montage et encodage du Best Of...", 75)
     output_path = export_best_of(
         video_path,
         selected_moments,
         output_name=output_name,
         fps=fps,
         has_audio=len(audio_array) > 0,
+        progress_callback=stage(75, 99),
     )
 
     # 11. Génération de la miniature

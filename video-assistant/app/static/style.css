@@ -197,6 +197,39 @@ main {
   line-height: 1.6;
 }
 
+.progress { margin-top: 18px; }
+.progress[hidden] { display: none; }
+
+.progress-header {
+  display: flex;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  color: var(--muted);
+  font-size: 11px;
+  letter-spacing: 1.1px;
+  text-transform: uppercase;
+}
+
+#progress-value {
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+
+.progress-track {
+  height: 6px;
+  overflow: hidden;
+  background: var(--line);
+  border-radius: 999px;
+}
+
+.progress-fill {
+  width: 0;
+  height: 100%;
+  background: var(--orange);
+  border-radius: inherit;
+  transition: width .4s ease;
+}
+
 .result { margin-top: 40px; }
 .result video { width: 100%; background: #000; border-radius: 8px; }
 .result .download-button { justify-content: center; }

@@ -8,7 +8,12 @@ AUDIO_SAMPLE_RATE = 22050
 
 
 # Calcule un score audio (énergie) par frame vidéo
-def compute_audio_scores(video_path, fps):
+def compute_audio_scores(
+    video_path,
+    fps,
+    progress_callback=None,
+    expected_frames=None,
+):
     """
     Lit la piste audio en flux (mono, 22050 Hz) avec ffmpeg et calcule
     l'énergie moyenne de chaque tranche correspondant à une frame vidéo.
@@ -60,6 +65,13 @@ def compute_audio_scores(video_path, fps):
             # Énergie moyenne (ramenée à l'échelle [-1, 1])
             energy = np.mean(np.abs(chunk)) / 32768.0
             audio_scores.append(energy)
+
+            # Progression, environ tous les 2 %
+            if progress_callback is not None and expected_frames:
+                step = max(1, expected_frames // 50)
+
+                if len(audio_scores) % step == 0:
+                    progress_callback(len(audio_scores) / expected_frames)
 
     finally:
         process.stdout.close()
