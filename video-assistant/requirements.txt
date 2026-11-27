@@ -7,3 +7,4 @@ matplotlib
 Flask
 moviepy
 gunicorn
+imageio-ffmpeg

@@ -1,24 +1,31 @@
 import os
+import subprocess
 from pathlib import Path
 
-from moviepy import VideoFileClip, concatenate_videoclips
+from imageio_ffmpeg import get_ffmpeg_exe
 
 
 # Réglages d'encodage modifiables par variables d'environnement.
 # Valeurs par défaut adaptées à un petit serveur (peu de CPU et de RAM).
 EXPORT_PRESET = os.environ.get("EXPORT_PRESET", "veryfast")
-EXPORT_THREADS = int(os.environ.get("EXPORT_THREADS", "2"))
+EXPORT_THREADS = os.environ.get("EXPORT_THREADS", "2")
+# Plus grand côté de la vidéo exportée (1280 = 720p en paysage).
+EXPORT_MAX_SIZE = int(os.environ.get("EXPORT_MAX_SIZE", "1280"))
 
 
-def export_best_of(video_path, moments, output_name="best_of.mp4", fps=None):
+def export_best_of(
+    video_path,
+    moments,
+    output_name="best_of.mp4",
+    fps=30.0,
+    has_audio=True,
+):
     """
-    Génère un Best Of à partir des segments sélectionnés.
+    Génère un Best Of à partir des segments sélectionnés (en frames).
 
-    output_name permet à l'application web d'attribuer un nom
-    unique à chaque vidéo générée.
-
-    fps doit être celui utilisé pendant l'analyse : les segments sont
-    exprimés en frames et doivent être convertis avec la même valeur.
+    Le montage est fait entièrement par ffmpeg : les passages retenus sont
+    sélectionnés puis recollés dans un seul flux, sans faire transiter les
+    images par Python. La mémoire utilisée reste faible et constante.
     """
     base_path = Path(__file__).resolve().parent.parent
     output_dir = base_path / "outputs"
@@ -26,59 +33,72 @@ def export_best_of(video_path, moments, output_name="best_of.mp4", fps=None):
 
     output_path = output_dir / output_name
 
-    # Fichier audio temporaire placé dans le dossier de sortie
-    # (le dossier courant n'est pas forcément accessible en écriture).
-    temp_audio_path = output_dir / f"{Path(output_name).stem}_temp_audio.m4a"
-
     print("🎬 Génération du Best Of avec audio...", flush=True)
 
-    video = VideoFileClip(str(video_path))
-    clips = []
-    final_clip = None
+    # Conversion des segments en secondes
+    segments = []
 
-    analysis_fps = fps or video.fps
+    for start, end in sorted(moments):
+        start_sec = max(0.0, start / fps)
+        end_sec = end / fps
 
-    try:
-        for start, end in moments:
-            start_sec = start / analysis_fps
-            end_sec = end / analysis_fps
+        if end_sec > start_sec:
+            segments.append((start_sec, end_sec))
 
-            # Limite les segments à la durée réelle de la vidéo.
-            start_sec = max(0, start_sec)
-            end_sec = min(video.duration, end_sec)
+    if not segments:
+        raise ValueError("Aucun segment valide à exporter.")
 
-            if end_sec > start_sec:
-                clips.append(video.subclipped(start_sec, end_sec))
+    # Expression ffmpeg : vraie si t appartient à l'un des segments
+    condition = "+".join(
+        f"between(t\\,{start:.3f}\\,{end:.3f})" for start, end in segments
+    )
 
-        if not clips:
-            raise ValueError("Aucun segment valide à exporter.")
+    video_filter = (
+        f"select='{condition}',"
+        "setpts=N/FRAME_RATE/TB,"
+        f"scale=w='min(iw\\,{EXPORT_MAX_SIZE})':h='min(ih\\,{EXPORT_MAX_SIZE})'"
+        ":force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        "format=yuv420p"
+    )
 
-        final_clip = concatenate_videoclips(clips)
+    command = [
+        get_ffmpeg_exe(),
+        "-v", "error",
+        "-y",
+        "-threads", EXPORT_THREADS,
+        "-i", str(video_path),
+        "-vf", video_filter,
+    ]
 
-        final_clip.write_videofile(
-            str(output_path),
-            codec="libx264",
-            audio_codec="aac",
-            preset=EXPORT_PRESET,
-            threads=EXPORT_THREADS,
-            temp_audiofile=str(temp_audio_path),
-            logger=None,
-        )
+    if has_audio:
+        command += [
+            "-af", f"aselect='{condition}',asetpts=N/SR/TB",
+            "-c:a", "aac",
+            "-b:a", "128k",
+        ]
+    else:
+        command += ["-an"]
 
-    finally:
-        if final_clip is not None:
-            final_clip.close()
+    command += [
+        "-c:v", "libx264",
+        "-preset", EXPORT_PRESET,
+        "-crf", "23",
+        "-threads", EXPORT_THREADS,
+        "-movflags", "+faststart",
+        str(output_path),
+    ]
 
-        for clip in clips:
-            clip.close()
+    result = subprocess.run(
+        command,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+        errors="replace",
+    )
 
-        video.close()
-
-        if temp_audio_path.exists():
-            try:
-                temp_audio_path.unlink()
-            except OSError:
-                pass
+    if result.returncode != 0 or not output_path.is_file():
+        details = (result.stderr or "").strip()[-500:]
+        raise RuntimeError(f"Échec de l'encodage ffmpeg : {details}")
 
     print(f"✅ Best Of exporté : {output_path}", flush=True)
     return output_path

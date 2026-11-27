@@ -282,6 +282,7 @@ def analyze_video(
         selected_moments,
         output_name=output_name,
         fps=fps,
+        has_audio=len(audio_array) > 0,
     )
 
     # 11. Génération de la miniature

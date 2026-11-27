@@ -1,4 +1,9 @@
+import os
 from pathlib import Path
+
+# Limite les threads de décodage d'OpenCV (mémoire dans un conteneur)
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "threads;1")
+
 import cv2
 import numpy as np
 

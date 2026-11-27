@@ -1,78 +1,131 @@
+import os
+import subprocess
+
+# Limite les threads de décodage d'OpenCV : dans un conteneur, il en crée
+# un par cœur de la machine hôte, ce qui fait exploser la mémoire.
+os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "threads;1")
+
 import cv2
 import numpy as np
+from imageio_ffmpeg import get_ffmpeg_exe
+
 from app.utils import normalize_signal
 
-# Largeur maximale des images analysées : les vidéos HD sont réduites
-# pour accélérer fortement l'analyse sur un serveur peu puissant.
-# Les scores étant normalisés ensuite, la détection reste équivalente.
-ANALYSIS_MAX_WIDTH = 640
+# Taille fixe des images analysées. Les vidéos sont réduites par ffmpeg
+# avant d'arriver dans Python : mémoire et calcul restent faibles quelle
+# que soit la résolution d'origine (HD, 4K...). Les scores étant
+# normalisés ensuite, la détection reste équivalente.
+ANALYSIS_WIDTH = 640
+ANALYSIS_HEIGHT = 360
+DECODE_THREADS = os.environ.get("DECODE_THREADS", "2")
 
 
-def to_analysis_gray(frame):
-    """Convertit une frame en niveaux de gris, réduite si nécessaire."""
-    height, width = frame.shape[:2]
+def read_video_metadata(video_path):
+    """Lit le FPS et le nombre de frames annoncés (sans décoder la vidéo)."""
+    cap = cv2.VideoCapture(str(video_path))
 
-    if width > ANALYSIS_MAX_WIDTH:
-        new_height = max(1, int(height * ANALYSIS_MAX_WIDTH / width))
-        frame = cv2.resize(
-            frame,
-            (ANALYSIS_MAX_WIDTH, new_height),
-            interpolation=cv2.INTER_AREA,
-        )
-
-    return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-
-
-# Calcule un score de mouvement pour chaque frame de la vidéo
-def compute_motion_scores(video_path):
-    cap = cv2.VideoCapture(video_path)
-
-    # Vérifie que la vidéo peut bien être ouverte
     if not cap.isOpened():
-        print("❌ Impossible d'ouvrir la vidéo")
-        return None, None, None
-    
-    # Récupération des métadonnées principales de la vidéo
+        return None, 0
+
     fps = cap.get(cv2.CAP_PROP_FPS)
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    cap.release()
 
     # Valeur de secours si les métadonnées ne donnent pas de FPS valide
     if not fps or fps <= 0 or fps > 240:
         fps = 30.0
 
-    print("📊 Analyse en cours...")
+    return fps, frame_count
+
+
+def iter_gray_frames(video_path, fps):
+    """
+    Décode la vidéo avec ffmpeg et renvoie les frames une par une,
+    en niveaux de gris et réduites à ANALYSIS_WIDTH x ANALYSIS_HEIGHT.
+    Le filtre fps garantit que l'indice de frame correspond à t * fps.
+    """
+    frame_size = ANALYSIS_WIDTH * ANALYSIS_HEIGHT
+
+    command = [
+        get_ffmpeg_exe(),
+        "-v", "error",
+        "-threads", DECODE_THREADS,
+        "-i", str(video_path),
+        "-an",
+        "-vf", (
+            f"fps={fps},"
+            f"scale={ANALYSIS_WIDTH}:{ANALYSIS_HEIGHT}:flags=area,"
+            "format=gray"
+        ),
+        "-f", "rawvideo",
+        "-",
+    ]
+
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        bufsize=frame_size * 4,
+    )
+
+    try:
+        while True:
+            raw = process.stdout.read(frame_size)
+
+            if len(raw) < frame_size:
+                break
+
+            yield np.frombuffer(raw, dtype=np.uint8).reshape(
+                ANALYSIS_HEIGHT, ANALYSIS_WIDTH
+            )
+
+    finally:
+        process.stdout.close()
+        process.kill()
+        process.wait()
+
+
+def gray_histogram(gray):
+    hist = cv2.calcHist([gray], [0], None, [256], [0, 256])
+    return cv2.normalize(hist, hist).flatten()
+
+
+# Calcule un score de mouvement pour chaque frame de la vidéo
+def compute_motion_scores(video_path):
+    fps, frame_count = read_video_metadata(video_path)
+
+    # Vérifie que la vidéo peut bien être ouverte
+    if fps is None:
+        print("❌ Impossible d'ouvrir la vidéo")
+        return None, None, None
+
+    print("📊 Analyse en cours...", flush=True)
     print(f"Frames totales : {frame_count}")
     print(f"FPS : {fps}")
+
+    frames = iter_gray_frames(video_path, fps)
+
     # Lecture de la première frame, utilisée comme référence initiale
-    ret, prev_frame = cap.read()
-    if not ret:
+    prev_gray = next(frames, None)
+
+    if prev_gray is None:
         print("❌ Impossible de lire la première frame")
-        cap.release()
         return None, None, None
-    
-    # Conversion en niveaux de gris pour simplifier l'analyse
-    prev_gray = to_analysis_gray(prev_frame)
-    # Calcul de l'histogramme initial pour comparer les variations visuelles globales
-    prev_hist = cv2.calcHist([prev_gray], [0], None, [256], [0, 256])
-    prev_hist = cv2.normalize(prev_hist, prev_hist).flatten()
+
+    # Histogramme initial pour comparer les variations visuelles globales
+    prev_hist = gray_histogram(prev_gray)
 
     frame_index = 1
     motion_scores = []
 
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
+    for gray in frames:
         # Affichage périodique de la progression
-        if frame_index % 100 == 0 and frame_count > 0:
+        if frame_index % 500 == 0 and frame_count > 0:
             progress = frame_index / frame_count * 100
-            print(f"Progression : {progress:.1f}%")
-
-        gray = to_analysis_gray(frame)
+            print(f"Progression : {progress:.1f}%", flush=True)
 
         # Histogramme de la frame courante
-        hist = cv2.calcHist([gray], [0], None, [256], [0, 256])
-        hist = cv2.normalize(hist, hist).flatten()
+        hist = gray_histogram(gray)
 
         # Différence pixel à pixel entre deux frames successives
         diff = cv2.absdiff(prev_gray, gray)
@@ -88,15 +141,11 @@ def compute_motion_scores(video_path):
         prev_gray = gray
         frame_index += 1
 
-    cap.release()
-
     # Conversion en tableau NumPy pour faciliter les traitements ultérieurs
     motion_array = np.array(motion_scores)
 
-    # Certains conteneurs (webm, mkv...) annoncent un nombre de frames
-    # erroné : on utilise alors le nombre de frames réellement lues.
-    if frame_count <= 0 or abs(frame_count - frame_index) > fps:
-        frame_count = frame_index
+    # Nombre de frames réellement lues (les métadonnées sont parfois fausses)
+    frame_count = frame_index
 
     return motion_array, fps, frame_count
 
