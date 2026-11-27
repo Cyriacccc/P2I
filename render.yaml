@@ -1,0 +1,16 @@
+# Configuration du service Render (Blueprint).
+# Reproduit les réglages du tableau de bord pour qu'ils soient versionnés.
+services:
+  - type: web
+    name: video-assistant
+    runtime: python
+    plan: free
+    rootDir: video-assistant
+    buildCommand: pip install -r requirements.txt
+    # Les autres réglages (1 worker, threads, timeout, port) sont dans
+    # video-assistant/gunicorn.conf.py.
+    startCommand: gunicorn app.web:app
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.13.7

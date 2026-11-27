@@ -11,8 +11,10 @@ import numpy as np
 def generate_thumbnail(video_path, moment, motion_array, output_dir=None):
     start, end, score = moment
 
-    # Sélection de la frame la plus "intense" (score maximal) dans le segment
-    best_frame = start + np.argmax(motion_array[start:end])
+    # Sélection de la frame la plus "intense" (score maximal) dans le segment.
+    # motion_array[i] compare les frames i et i + 1 : le score décrit donc
+    # la frame i + 1, d'où le décalage de 1.
+    best_frame = start + int(np.argmax(motion_array[start:end])) + 1
 
     # Ouverture de la vidéo et positionnement sur la frame sélectionnée
     cap = cv2.VideoCapture(video_path)

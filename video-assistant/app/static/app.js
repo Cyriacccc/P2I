@@ -41,15 +41,43 @@ function updateSettingValue(control) {
         output.textContent = value.toFixed(2);
     } else if (control.id === "max-scene-duration") {
         output.textContent = `${value.toFixed(1)} s`;
+    } else if (control.id.includes("bestof-duration")) {
+        output.textContent = `${value.toFixed(0)} s`;
     } else {
         output.textContent = value.toFixed(1);
     }
+}
+
+
+// Garder la durée minimale du Best Of inférieure ou égale à la maximale
+const minDurationInput = document.getElementById("min-bestof-duration");
+const maxDurationInput = document.getElementById("max-bestof-duration");
+
+function keepDurationsConsistent(changedControl) {
+    if (!minDurationInput || !maxDurationInput) return;
+
+    const minValue = Number(minDurationInput.value);
+    const maxValue = Number(maxDurationInput.value);
+
+    if (minValue <= maxValue) return;
+
+    if (changedControl === minDurationInput) {
+        // Le minimum dépasse le maximum : on remonte le maximum
+        maxDurationInput.value = minValue;
+    } else {
+        // Le maximum passe sous le minimum : on descend le minimum
+        minDurationInput.value = maxValue;
+    }
+
+    updateSettingValue(minDurationInput);
+    updateSettingValue(maxDurationInput);
 }
 
 // Actualiser les valeurs des réglages
 settingInputs.forEach(control => {
     control.addEventListener("input", () => {
         updateSettingValue(control);
+        keepDurationsConsistent(control);
     });
 
     updateSettingValue(control);
@@ -65,7 +93,9 @@ const defaultSettings = {
     "k-video-highlight": "0.7",
     "audio-weight": "0.3",
     "video-weight": "0.7",
-    "max-scene-duration": "3"
+    "max-scene-duration": "3",
+    "min-bestof-duration": "30",
+    "max-bestof-duration": "60"
 };
 
 // Réinitialiser les réglages
@@ -239,6 +269,16 @@ generateButton.addEventListener("click", async () => {
 
     // Éviter les doubles clics
     if (!selectedFile || isProcessing) return;
+
+    // Vérifier les durées avant d'envoyer la vidéo (l'envoi peut être long)
+    if (
+        minDurationInput && maxDurationInput &&
+        Number(minDurationInput.value) > Number(maxDurationInput.value)
+    ) {
+        notice.textContent =
+            "La durée minimale doit être inférieure ou égale à la durée maximale.";
+        return;
+    }
 
     isProcessing = true;
 

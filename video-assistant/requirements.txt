@@ -1,9 +1,8 @@
-
-opencv-python-headless
-numpy
-pandas
-tqdm
-matplotlib
-Flask
-gunicorn
-imageio-ffmpeg
+# Versions figées pour que Render installe exactement ce qui a été testé.
+# gunicorn 27.0.1 est la version validée sur Render (non utilisable sous Windows).
+Flask==3.1.3
+gunicorn==27.0.1
+imageio-ffmpeg==0.6.0
+matplotlib==3.10.8
+numpy==2.4.3
+opencv-python-headless==5.0.0.93
