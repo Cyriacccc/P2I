@@ -5,6 +5,8 @@ from pathlib import Path
 
 from imageio_ffmpeg import get_ffmpeg_exe
 
+from app.video_analysis import read_video_metadata
+
 # Réglages d'encodage modifiables par variables d'environnement.
 # Valeurs par défaut adaptées à un petit serveur (peu de CPU et de RAM).
 EXPORT_PRESET = os.environ.get("EXPORT_PRESET", "veryfast")
@@ -87,6 +89,11 @@ def export_best_of(
         f"between(t\\,{start:.3f}\\,{end:.3f})" for start, end in segments
     )
 
+    # Cadence de la vidéo d'origine, imposée à la sortie : sans elle,
+    # certaines versions de ffmpeg (dont celle de Render) sortent à 25 i/s
+    # et dupliquent des images après la sélection des extraits.
+    source_fps, _ = read_video_metadata(video_path)
+
     crop = OUTPUT_FORMATS.get(output_format)
 
     video_filter = (
@@ -120,6 +127,9 @@ def export_best_of(
         ]
     else:
         command += ["-an"]
+
+    if source_fps:
+        command += ["-r", f"{source_fps:.3f}"]
 
     command += [
         "-c:v", "libx264",
