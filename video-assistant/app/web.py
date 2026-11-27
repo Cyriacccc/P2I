@@ -1,5 +1,6 @@
-
+import hmac
 import json
+import logging
 import os
 import shutil
 import threading
@@ -8,10 +9,19 @@ import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
-from flask import Flask, jsonify, render_template, request, send_file, url_for
+from flask import (
+    Flask,
+    Response,
+    jsonify,
+    render_template,
+    request,
+    send_file,
+    url_for,
+)
 from werkzeug.utils import secure_filename
 
 from app.analyze_video import analyze_video
+from app.video_analysis import read_video_metadata
 
 
 # --------------------------------------------------
@@ -19,6 +29,13 @@ from app.analyze_video import analyze_video
 # --------------------------------------------------
 
 app = Flask(__name__)
+
+# Logs visibles dans la console locale et dans les logs Render.
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(levelname)s %(message)s",
+)
+app.logger.setLevel(logging.INFO)
 
 APP_DIR = Path(__file__).resolve().parent
 PROJECT_DIR = APP_DIR.parent
@@ -29,8 +46,22 @@ OUTPUT_DIR = PROJECT_DIR / "outputs"
 ALLOWED_EXTENSIONS = {"mp4", "mov", "avi", "mkv", "webm"}
 MAX_UPLOAD_SIZE = 500 * 1024 * 1024
 
+# Durée maximale acceptée pour une vidéo source (0 = pas de limite).
+MAX_VIDEO_DURATION = float(os.environ.get("MAX_VIDEO_DURATION_SECONDS", "600"))
+
+# Mot de passe facultatif : s'il est défini, tout le site le demande.
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+
 # Durée de conservation des Best Of générés (le disque Render est limité).
 JOB_RETENTION_SECONDS = int(os.environ.get("JOB_RETENTION_HOURS", "6")) * 3600
+
+# Fichiers d'analyse affichables dans l'interface (nom → titre).
+ARTIFACTS = {
+    "thumbnail.png": "Miniature",
+    "combined_plot.png": "Score fusionné audio + vidéo",
+    "motion_plot.png": "Mouvement et coupures de scène",
+    "audio_plot.png": "Énergie audio",
+}
 
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE
 
@@ -40,10 +71,14 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # Une seule analyse à la fois pour limiter la consommation mémoire.
 executor = ThreadPoolExecutor(max_workers=1)
 
-# L'état des tâches est enregistré sur disque (un fichier JSON par tâche)
-# et non plus seulement en mémoire : il reste lisible si le serveur
-# redémarre ou si plusieurs processus gunicorn répondent aux requêtes.
+# L'état des tâches est enregistré sur disque (un fichier JSON par tâche) :
+# il reste lisible si le serveur redémarre ou si plusieurs processus
+# gunicorn répondent aux requêtes.
 jobs_lock = threading.Lock()
+
+
+class JobCancelled(Exception):
+    """Levée dans le traitement quand l'utilisateur annule la tâche."""
 
 
 # --------------------------------------------------
@@ -55,6 +90,10 @@ def allowed_file(filename):
         "." in filename
         and filename.rsplit(".", 1)[1].lower() in ALLOWED_EXTENSIONS
     )
+
+
+def valid_job_id(job_id):
+    return job_id.isalnum() and len(job_id) <= 64
 
 
 def jobs_dir():
@@ -92,11 +131,25 @@ def update_job(job_id, **values):
         job = read_job(job_id)
 
         if job is None:
-            return
+            return None
 
         job.update(values)
         job["updated_at"] = time.time()
         write_job(job_id, job)
+        return job
+
+
+def active_jobs():
+    """Tâches en attente ou en cours, de la plus ancienne à la plus récente."""
+    jobs = []
+
+    for path in jobs_dir().glob("*.json"):
+        job = read_job(path.stem)
+
+        if job and job.get("status") in {"queued", "processing"}:
+            jobs.append((job.get("created_at", 0), path.stem))
+
+    return [job_id for _, job_id in sorted(jobs)]
 
 
 def mark_interrupted_jobs():
@@ -139,16 +192,53 @@ def cleanup_old_files():
                 pass
 
 
+def remove_file(path):
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        app.logger.warning("Impossible de supprimer le fichier : %s", path)
+
+
 mark_interrupted_jobs()
 
 
-@app.context_processor
-def inject_static_url():
+# --------------------------------------------------
+# MOT DE PASSE FACULTATIF
+# --------------------------------------------------
+
+@app.before_request
+def require_password():
     """
-    Fournit static_url() aux templates : ajoute la date de modification
-    du fichier à son adresse (?v=...). Après chaque déploiement l'adresse
-    change, donc le navigateur recharge le CSS/JS au lieu de garder
-    l'ancienne version en cache.
+    Si APP_PASSWORD est défini, le navigateur demande un identifiant
+    (n'importe lequel) et ce mot de passe avant d'ouvrir le site.
+    """
+    if not APP_PASSWORD:
+        return None
+
+    auth = request.authorization
+    password = (auth.password or "") if auth else ""
+
+    if hmac.compare_digest(password.encode(), APP_PASSWORD.encode()):
+        return None
+
+    return Response(
+        "Mot de passe requis.",
+        401,
+        {"WWW-Authenticate": 'Basic realm="FRAME"'},
+    )
+
+
+# --------------------------------------------------
+# DONNÉES POUR LES TEMPLATES
+# --------------------------------------------------
+
+@app.context_processor
+def inject_template_helpers():
+    """
+    static_url() ajoute la date de modification du fichier à son adresse
+    (?v=...) : après chaque déploiement l'adresse change, donc le navigateur
+    recharge le CSS/JS au lieu de garder l'ancienne version en cache.
     """
     def static_url(filename):
         try:
@@ -158,7 +248,10 @@ def inject_static_url():
 
         return url_for("static", filename=filename, v=version)
 
-    return {"static_url": static_url}
+    return {
+        "static_url": static_url,
+        "max_video_duration": int(MAX_VIDEO_DURATION),
+    }
 
 
 # --------------------------------------------------
@@ -172,10 +265,16 @@ def process_video(job_id, input_path, settings):
     output_path = OUTPUT_DIR / f"{job_id}.mp4"
 
     try:
+        job = read_job(job_id)
+
+        if job is None or job.get("cancel_requested"):
+            raise JobCancelled()
+
         update_job(
             job_id,
             status="processing",
             message="Analyse du mouvement et du son...",
+            started_at=time.time(),
         )
 
         def on_progress(message=None, percent=None):
@@ -187,15 +286,15 @@ def process_video(job_id, input_path, settings):
             if percent is not None:
                 values["progress"] = percent
 
-            if values:
-                update_job(job_id, **values)
+            job = update_job(job_id, **values) if values else read_job(job_id)
 
-        print(
-            f"🎬 [{job_id}] Début de l'analyse vidéo",
-            flush=True,
-        )
+            # Interrompt le traitement dès que l'annulation est demandée.
+            # Les sous-processus ffmpeg sont arrêtés par les blocs finally.
+            if job is None or job.get("cancel_requested"):
+                raise JobCancelled()
 
-        # Lancer l'algorithme existant.
+        app.logger.info("[%s] Début de l'analyse vidéo", job_id)
+
         result = analyze_video(
             str(input_path),
             k_audio=settings["k_audio"],
@@ -211,11 +310,6 @@ def process_video(job_id, input_path, settings):
             progress_callback=on_progress,
         )
 
-        print(
-            f"✅ [{job_id}] Analyse terminée",
-            flush=True,
-        )
-
         # Récupérer le chemin retourné par l'algorithme.
         if result:
             result_path = Path(result)
@@ -229,9 +323,18 @@ def process_video(job_id, input_path, settings):
                 "L'algorithme n'a pas produit le fichier Best Of attendu."
             )
 
-        # IMPORTANT :
-        # On construit directement les URL pour éviter d'appeler
-        # url_for() depuis le thread d'arrière-plan.
+        # Graphiques et miniature effectivement produits.
+        # Les URL sont construites à la main : url_for() n'est pas
+        # utilisable depuis ce thread d'arrière-plan.
+        artifacts = [
+            {
+                "title": title,
+                "url": f"/api/artifact/{job_id}/{name}",
+            }
+            for name, title in ARTIFACTS.items()
+            if (artifacts_dir / name).is_file()
+        ]
+
         update_job(
             job_id,
             status="completed",
@@ -239,18 +342,25 @@ def process_video(job_id, input_path, settings):
             progress=100,
             preview_url=f"/api/preview/{job_id}",
             download_url=f"/api/download/{job_id}",
+            artifacts=artifacts,
         )
 
-        print(
-            f"🎉 [{job_id}] Best Of créé : {output_path}",
-            flush=True,
+        app.logger.info("[%s] Best Of créé : %s", job_id, output_path)
+
+    except JobCancelled:
+        app.logger.info("[%s] Génération annulée", job_id)
+
+        update_job(
+            job_id,
+            status="cancelled",
+            message="Génération annulée.",
         )
+
+        remove_file(output_path)
+        shutil.rmtree(artifacts_dir, ignore_errors=True)
 
     except Exception as error:
-        app.logger.exception(
-            "[%s] Échec de la génération",
-            job_id,
-        )
+        app.logger.exception("[%s] Échec de la génération", job_id)
 
         update_job(
             job_id,
@@ -261,15 +371,7 @@ def process_video(job_id, input_path, settings):
 
     finally:
         # Supprimer la vidéo source temporaire.
-        try:
-            if input_path.exists():
-                input_path.unlink()
-
-        except OSError:
-            app.logger.warning(
-                "Impossible de supprimer la vidéo temporaire : %s",
-                input_path,
-            )
+        remove_file(input_path)
 
 
 # --------------------------------------------------
@@ -281,135 +383,95 @@ def index():
     return render_template("index.html")
 
 
+@app.route("/favicon.ico")
+def favicon():
+    return send_file(APP_DIR / "static" / "favicon.svg", mimetype="image/svg+xml")
+
+
 # --------------------------------------------------
 # DÉMARRER UNE GÉNÉRATION
 # --------------------------------------------------
 
-@app.route("/api/generate", methods=["POST"])
-def generate_best_of():
-    print("========== REQUÊTE /api/generate REÇUE ==========", flush=True)
-
-    print(
-        "🚀 Requête de génération reçue",
-        flush=True,
-    )
-
-    # Vérifier la présence de la vidéo.
-    if "video" not in request.files:
-        return jsonify({
-            "error": "Aucune vidéo n'a été envoyée."
-        }), 400
-
-    video = request.files["video"]
-
-    if not video.filename:
-        return jsonify({
-            "error": "Veuillez sélectionner une vidéo."
-        }), 400
-
-    if not allowed_file(video.filename):
-        return jsonify({
-            "error": (
-                "Format non accepté. "
-                "Utilisez MP4, MOV, AVI, MKV ou WEBM."
-            )
-        }), 400
-
-    # Lire les réglages envoyés par l'interface.
+def read_settings(form):
+    """Lit et valide les réglages. Renvoie (réglages, message d'erreur)."""
     try:
         settings = {
-            "k_audio": float(
-                request.form.get("k_audio", 0.7)
-            ),
-            "k_video_cut": float(
-                request.form.get("k_video_cut", 2.0)
-            ),
-            "k_video_highlight": float(
-                request.form.get("k_video_highlight", 0.7)
-            ),
-            "audio_weight": float(
-                request.form.get("audio_weight", 0.3)
-            ),
-            "video_weight": float(
-                request.form.get("video_weight", 0.7)
-            ),
-            "max_scene_duration": float(
-                request.form.get("max_scene_duration", 3.0)
-            ),
-            "min_bestof_duration": float(
-                request.form.get("min_bestof_duration", 30)
-            ),
-            "max_bestof_duration": float(
-                request.form.get("max_bestof_duration", 60)
-            ),
+            "k_audio": float(form.get("k_audio", 0.7)),
+            "k_video_cut": float(form.get("k_video_cut", 2.0)),
+            "k_video_highlight": float(form.get("k_video_highlight", 0.7)),
+            "audio_weight": float(form.get("audio_weight", 0.3)),
+            "video_weight": float(form.get("video_weight", 0.7)),
+            "max_scene_duration": float(form.get("max_scene_duration", 3.0)),
+            "min_bestof_duration": float(form.get("min_bestof_duration", 30)),
+            "max_bestof_duration": float(form.get("max_bestof_duration", 60)),
         }
-
     except (ValueError, TypeError):
-        return jsonify({
-            "error": "Un ou plusieurs réglages sont invalides."
-        }), 400
+        return None, "Un ou plusieurs réglages sont invalides."
 
-    # Valider les réglages.
     if not 0 <= settings["k_audio"] <= 2:
-        return jsonify({
-            "error": "Le seuil audio doit être entre 0 et 2."
-        }), 400
+        return None, "Le seuil audio doit être entre 0 et 2."
 
     if not 0.5 <= settings["k_video_cut"] <= 4:
-        return jsonify({
-            "error": "Le seuil de coupure doit être entre 0,5 et 4."
-        }), 400
+        return None, "Le seuil de coupure doit être entre 0,5 et 4."
 
     if not 0 <= settings["k_video_highlight"] <= 2:
-        return jsonify({
-            "error": "Le seuil des moments forts doit être entre 0 et 2."
-        }), 400
+        return None, "Le seuil des moments forts doit être entre 0 et 2."
 
     if not (
         0 <= settings["audio_weight"] <= 1
         and 0 <= settings["video_weight"] <= 1
     ):
-        return jsonify({
-            "error": (
-                "Les poids audio et vidéo doivent être entre 0 et 1."
-            )
-        }), 400
+        return None, "Les poids audio et vidéo doivent être entre 0 et 1."
 
-    if (
-        settings["audio_weight"] + settings["video_weight"]
-        <= 0
-    ):
-        return jsonify({
-            "error": "Au moins un des deux poids doit être positif."
-        }), 400
+    if settings["audio_weight"] + settings["video_weight"] <= 0:
+        return None, "Au moins un des deux poids doit être positif."
 
     if not 1 <= settings["max_scene_duration"] <= 10:
+        return None, (
+            "La durée maximale des scènes doit être entre 1 et 10 secondes."
+        )
+
+    if not 0 < settings["min_bestof_duration"] <= 600:
+        return None, "La durée minimale doit être comprise entre 0 et 600 s."
+
+    if not 0 < settings["max_bestof_duration"] <= 600:
+        return None, "La durée maximale doit être comprise entre 0 et 600 s."
+
+    if settings["max_bestof_duration"] < settings["min_bestof_duration"]:
+        return None, (
+            "La durée maximale doit être supérieure "
+            "ou égale à la durée minimale."
+        )
+
+    return settings, None
+
+
+@app.route("/api/generate", methods=["POST"])
+def generate_best_of():
+    app.logger.info("Requête de génération reçue")
+
+    # Vérifier la présence de la vidéo.
+    if "video" not in request.files:
+        return jsonify({"error": "Aucune vidéo n'a été envoyée."}), 400
+
+    video = request.files["video"]
+
+    if not video.filename:
+        return jsonify({"error": "Veuillez sélectionner une vidéo."}), 400
+
+    if not allowed_file(video.filename):
         return jsonify({
-            "error": (
-                "La durée maximale des scènes doit être entre 1 et 10 secondes."
-            )
+            "error": "Format non accepté. Utilisez MP4, MOV, AVI, MKV ou WEBM."
         }), 400
 
-    if settings["min_bestof_duration"] <= 0:
-        return jsonify({
-            "error": "La durée minimale doit être positive."
-        }), 400
+    settings, error = read_settings(request.form)
 
-    if (
-        settings["max_bestof_duration"]
-        < settings["min_bestof_duration"]
-    ):
-        return jsonify({
-            "error": (
-                "La durée maximale doit être supérieure "
-                "ou égale à la durée minimale."
-            )
-        }), 400
+    if error:
+        return jsonify({"error": error}), 400
 
     # Libérer de la place sur le disque avant une nouvelle génération.
     cleanup_old_files()
 
-    # Créer un identifiant unique pour cette génération.
     job_id = uuid.uuid4().hex
 
     original_name = secure_filename(video.filename)
@@ -418,15 +480,22 @@ def generate_best_of():
     input_path = UPLOAD_DIR / f"{job_id}{extension}"
 
     try:
-        # Enregistrer la vidéo envoyée.
         video.save(str(input_path))
+        app.logger.info("[%s] Vidéo reçue : %s", job_id, original_name)
 
-        print(
-            f"📥 [{job_id}] Vidéo reçue : {original_name}",
-            flush=True,
-        )
+        # Refuser les vidéos trop longues (protège le serveur partagé).
+        if MAX_VIDEO_DURATION > 0:
+            fps, frame_count = read_video_metadata(input_path)
 
-        # Enregistrer l'état initial de la tâche.
+            if fps and frame_count / fps > MAX_VIDEO_DURATION:
+                remove_file(input_path)
+                return jsonify({
+                    "error": (
+                        "La vidéo dépasse la durée maximale autorisée "
+                        f"({int(MAX_VIDEO_DURATION // 60)} min)."
+                    )
+                }), 400
+
         with jobs_lock:
             write_job(job_id, {
                 "status": "queued",
@@ -436,52 +505,23 @@ def generate_best_of():
                 "updated_at": time.time(),
             })
 
-        # Lancer le traitement en arrière-plan.
-        executor.submit(
-            process_video,
-            job_id,
-            input_path,
-            settings,
-        )
-        print("========== DÉBUT DU TRAITEMENT VIDÉO ==========", flush=True)
+        executor.submit(process_video, job_id, input_path, settings)
 
-        print(
-            f"⏳ [{job_id}] Tâche envoyée au traitement en arrière-plan",
-            flush=True,
-        )
+        app.logger.info("[%s] Tâche envoyée au traitement", job_id)
 
-        # Répondre immédiatement au navigateur.
         return jsonify({
             "success": True,
             "job_id": job_id,
-            "status_url": url_for(
-                "job_status",
-                job_id=job_id,
-            ),
+            "status_url": url_for("job_status", job_id=job_id),
+            "cancel_url": url_for("cancel_job", job_id=job_id),
             "message": "La génération a démarré.",
         }), 202
 
-    except Exception as error:
-        print(f"========== ERREUR DÉMARRAGE : {error!r} ==========", flush=True)
-        app.logger.exception(
-            "Impossible de démarrer la génération"
-        )
+    except Exception:
+        app.logger.exception("Impossible de démarrer la génération")
 
-        # Nettoyer la vidéo en cas d'erreur au démarrage.
-        try:
-            if input_path.exists():
-                input_path.unlink()
-
-        except OSError:
-            app.logger.warning(
-                "Impossible de supprimer le fichier : %s",
-                input_path,
-            )
-
-        try:
-            job_path(job_id).unlink()
-        except OSError:
-            pass
+        remove_file(input_path)
+        remove_file(job_path(job_id))
 
         return jsonify({
             "error": "Impossible de démarrer la génération."
@@ -495,69 +535,85 @@ def generate_best_of():
 @app.route("/api/status/<job_id>", methods=["GET"])
 def job_status(job_id):
 
-    if not job_id.isalnum():
-        return jsonify({
-            "error": "Identifiant invalide."
-        }), 400
+    if not valid_job_id(job_id):
+        return jsonify({"error": "Identifiant invalide."}), 400
 
     job = read_job(job_id)
 
     if job is None:
         return jsonify({
             "status": "unknown",
-            "message": (
-                "Tâche introuvable. "
-                "Le serveur a peut-être redémarré."
-            ),
+            "message": "Tâche introuvable. Le serveur a peut-être redémarré.",
         }), 404
+
+    # Position dans la file d'attente (nombre de vidéos avant celle-ci).
+    if job.get("status") == "queued":
+        queue = active_jobs()
+
+        if job_id in queue:
+            ahead = queue.index(job_id)
+            job["queue_position"] = ahead
+
+            if ahead > 0:
+                job["message"] = (
+                    f"En attente : {ahead} vidéo"
+                    f"{'s' if ahead > 1 else ''} avant la tienne."
+                )
 
     return jsonify(job), 200
 
 
 # --------------------------------------------------
-# PRÉVISUALISATION
+# ANNULER
+# --------------------------------------------------
+
+@app.route("/api/cancel/<job_id>", methods=["POST"])
+def cancel_job(job_id):
+
+    if not valid_job_id(job_id):
+        return jsonify({"error": "Identifiant invalide."}), 400
+
+    job = update_job(job_id, cancel_requested=True)
+
+    if job is None:
+        return jsonify({"error": "Tâche introuvable."}), 404
+
+    if job.get("status") in {"completed", "failed", "cancelled"}:
+        return jsonify({"status": job["status"]}), 200
+
+    app.logger.info("[%s] Annulation demandée", job_id)
+
+    return jsonify({"status": "cancelling"}), 202
+
+
+# --------------------------------------------------
+# PRÉVISUALISATION, TÉLÉCHARGEMENT ET GRAPHIQUES
 # --------------------------------------------------
 
 @app.route("/api/preview/<job_id>", methods=["GET"])
 def preview_video(job_id):
 
-    if not job_id.isalnum():
-        return jsonify({
-            "error": "Identifiant invalide."
-        }), 400
+    if not valid_job_id(job_id):
+        return jsonify({"error": "Identifiant invalide."}), 400
 
     video_path = OUTPUT_DIR / f"{job_id}.mp4"
 
     if not video_path.is_file():
-        return jsonify({
-            "error": "Vidéo introuvable."
-        }), 404
+        return jsonify({"error": "Vidéo introuvable."}), 404
 
-    return send_file(
-        video_path,
-        mimetype="video/mp4",
-        conditional=True,
-    )
+    return send_file(video_path, mimetype="video/mp4", conditional=True)
 
-
-# --------------------------------------------------
-# TÉLÉCHARGEMENT
-# --------------------------------------------------
 
 @app.route("/api/download/<job_id>", methods=["GET"])
 def download_video(job_id):
 
-    if not job_id.isalnum():
-        return jsonify({
-            "error": "Identifiant invalide."
-        }), 400
+    if not valid_job_id(job_id):
+        return jsonify({"error": "Identifiant invalide."}), 400
 
     video_path = OUTPUT_DIR / f"{job_id}.mp4"
 
     if not video_path.is_file():
-        return jsonify({
-            "error": "Vidéo introuvable."
-        }), 404
+        return jsonify({"error": "Vidéo introuvable."}), 404
 
     return send_file(
         video_path,
@@ -566,6 +622,21 @@ def download_video(job_id):
         download_name="best_of.mp4",
         conditional=True,
     )
+
+
+@app.route("/api/artifact/<job_id>/<name>", methods=["GET"])
+def job_artifact(job_id, name):
+
+    # Seuls les fichiers connus sont servis (pas de chemin arbitraire).
+    if not valid_job_id(job_id) or name not in ARTIFACTS:
+        return jsonify({"error": "Fichier invalide."}), 400
+
+    path = OUTPUT_DIR / job_id / name
+
+    if not path.is_file():
+        return jsonify({"error": "Fichier introuvable."}), 404
+
+    return send_file(path, mimetype="image/png")
 
 
 # --------------------------------------------------

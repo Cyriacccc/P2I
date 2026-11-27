@@ -12,7 +12,7 @@ def wait_for_job(client, status_url, timeout=10):
     while time.time() < deadline:
         data = client.get(status_url).get_json()
 
-        if data["status"] in {"completed", "failed"}:
+        if data["status"] in {"completed", "failed", "cancelled"}:
             return data
 
         time.sleep(0.05)
@@ -163,3 +163,126 @@ def test_interrupted_job_is_reported_as_failed(monkeypatch, tmp_path):
 
     data = client.get("/api/status/abc123").get_json()
     assert data["status"] == "failed"
+
+
+def post_video(client):
+    return client.post(
+        "/api/generate",
+        data={"video": (io.BytesIO(b"fake input"), "test.mp4")},
+        content_type="multipart/form-data",
+    )
+
+
+def test_completed_job_lists_analysis_images(monkeypatch, tmp_path):
+    client, output_dir = setup_test_app(tmp_path, monkeypatch)
+
+    def fake_analyze_video(video_path, output_name, artifacts_dir, **kwargs):
+        artifacts_dir.mkdir(parents=True, exist_ok=True)
+        (artifacts_dir / "combined_plot.png").write_bytes(b"png")
+        result = output_dir / output_name
+        result.write_bytes(b"mp4")
+        return str(result)
+
+    monkeypatch.setattr(web, "analyze_video", fake_analyze_video)
+
+    data = wait_for_job(client, post_video(client).get_json()["status_url"])
+
+    assert data["status"] == "completed"
+    assert [a["title"] for a in data["artifacts"]] == [
+        "Score fusionné audio + vidéo"
+    ]
+
+    image = client.get(data["artifacts"][0]["url"])
+    assert image.status_code == 200
+    assert image.data == b"png"
+
+
+def test_artifact_route_only_serves_known_files(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    assert client.get("/api/artifact/abc123/secret.txt").status_code == 400
+    assert client.get("/api/artifact/abc123/thumbnail.png").status_code == 404
+
+
+def test_job_can_be_cancelled(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    def slow_analysis(*args, progress_callback, **kwargs):
+        # Signale sa progression jusqu'à être interrompu par l'annulation
+        for percent in range(1000):
+            progress_callback("Analyse du mouvement...", percent % 100)
+            time.sleep(0.01)
+
+        raise AssertionError("L'annulation n'a pas interrompu l'analyse.")
+
+    monkeypatch.setattr(web, "analyze_video", slow_analysis)
+
+    started = post_video(client).get_json()
+    time.sleep(0.1)
+
+    response = client.post(started["cancel_url"])
+    assert response.status_code in (200, 202)
+
+    data = wait_for_job(client, started["status_url"])
+    assert data["status"] == "cancelled"
+
+
+def test_queue_position_is_reported(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    web.write_job("first", {"status": "processing", "created_at": 1})
+    web.write_job("second", {"status": "queued", "created_at": 2})
+    web.write_job("third", {"status": "queued", "created_at": 3})
+
+    data = client.get("/api/status/third").get_json()
+
+    assert data["queue_position"] == 2
+    assert "2 vidéos avant la tienne" in data["message"]
+
+
+def test_rejects_too_long_video(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    monkeypatch.setattr(web, "MAX_VIDEO_DURATION", 600)
+    monkeypatch.setattr(web, "read_video_metadata", lambda path: (30.0, 30 * 700))
+
+    response = post_video(client)
+
+    assert response.status_code == 400
+    assert "durée maximale" in response.get_json()["error"]
+
+
+def test_password_protects_the_site(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    monkeypatch.setattr(web, "APP_PASSWORD", "secret")
+
+    assert client.get("/").status_code == 401
+
+    response = client.get("/", auth=("frame", "secret"))
+    assert response.status_code == 200
+
+
+def test_rejects_inconsistent_durations(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    response = client.post(
+        "/api/generate",
+        data={
+            "video": (io.BytesIO(b"fake input"), "test.mp4"),
+            "min_bestof_duration": "90",
+            "max_bestof_duration": "30",
+        },
+        content_type="multipart/form-data",
+    )
+
+    assert response.status_code == 400
+
+
+def test_favicon(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    response = client.get("/favicon.ico")
+
+    assert response.status_code == 200
+    assert response.mimetype == "image/svg+xml"

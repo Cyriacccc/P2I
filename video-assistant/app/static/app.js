@@ -1,4 +1,3 @@
-
 // ==================================================
 // FRAME — VIDEO ASSISTANT
 // Gestion de l'interface et génération du Best Of
@@ -13,17 +12,35 @@ const input = document.getElementById("video-input");
 const dropZone = document.getElementById("drop-zone");
 const fileInfo = document.getElementById("file-info");
 const fileName = document.getElementById("file-name");
+const fileWarning = document.getElementById("file-warning");
 const removeButton = document.getElementById("remove-file");
 const generateButton = document.getElementById("generate-button");
 const buttonLabel = document.getElementById("button-label");
+const cancelButton = document.getElementById("cancel-button");
 const notice = document.getElementById("notice");
 const result = document.getElementById("result");
 const resultVideo = document.getElementById("result-video");
 const downloadLink = document.getElementById("download-link");
+const analysis = document.getElementById("analysis");
+const analysisGrid = document.getElementById("analysis-grid");
+
+const progress = document.getElementById("progress");
+const progressFill = document.getElementById("progress-fill");
+const progressLabel = document.getElementById("progress-label");
+const progressValue = document.getElementById("progress-value");
+
+// Limites (les mêmes que côté serveur)
+const MAX_FILE_SIZE = 500 * 1024 * 1024;
+const MAX_VIDEO_DURATION = Number(document.body.dataset.maxVideoDuration || 0);
+
+// Au-delà, on prévient que le traitement sera long
+const HEAVY_FILE_SIZE = 200 * 1024 * 1024;
+const HEAVY_DURATION = 180;
+const HEAVY_RESOLUTION = 2500;
 
 
 // --------------------------------------------------
-// GESTION DES RÉGLAGES
+// AFFICHAGE DES RÉGLAGES
 // --------------------------------------------------
 
 const settingInputs = document.querySelectorAll(
@@ -46,6 +63,15 @@ function updateSettingValue(control) {
     } else {
         output.textContent = value.toFixed(1);
     }
+}
+
+function setSetting(id, value) {
+    const control = document.getElementById(id);
+
+    if (!control) return;
+
+    control.value = value;
+    updateSettingValue(control);
 }
 
 
@@ -73,11 +99,65 @@ function keepDurationsConsistent(changedControl) {
     updateSettingValue(maxDurationInput);
 }
 
+
+// --------------------------------------------------
+// PRÉRÉGLAGES (SENSIBLE / ÉQUILIBRÉ / STRICT)
+// Mêmes valeurs que dans cli.py
+// --------------------------------------------------
+
+const PRESETS = {
+    sensible: { "k-audio": 0.4, "k-video-cut": 1.5, "k-video-highlight": 0.5 },
+    equilibre: { "k-audio": 0.7, "k-video-cut": 2.0, "k-video-highlight": 0.7 },
+    strict: { "k-audio": 1.2, "k-video-cut": 2.5, "k-video-highlight": 1.0 }
+};
+
+const presetButtons = document.querySelectorAll(".preset");
+const presetCustom = document.getElementById("preset-custom");
+
+function showActivePreset(name) {
+    presetButtons.forEach(button => {
+        button.setAttribute(
+            "aria-checked",
+            String(button.dataset.preset === name)
+        );
+    });
+
+    if (presetCustom) presetCustom.hidden = name !== null;
+}
+
+function applyPreset(name) {
+    Object.entries(PRESETS[name]).forEach(([id, value]) => {
+        setSetting(id, value);
+    });
+
+    showActivePreset(name);
+}
+
+// Retrouver le préréglage correspondant aux curseurs (ou aucun)
+function detectPreset() {
+    const match = Object.keys(PRESETS).find(name =>
+        Object.entries(PRESETS[name]).every(([id, value]) =>
+            Math.abs(Number(document.getElementById(id).value) - value) < 1e-6
+        )
+    );
+
+    showActivePreset(match || null);
+}
+
+presetButtons.forEach(button => {
+    button.addEventListener("click", () => {
+        if (!isProcessing) applyPreset(button.dataset.preset);
+    });
+});
+
+
 // Actualiser les valeurs des réglages
 settingInputs.forEach(control => {
     control.addEventListener("input", () => {
         updateSettingValue(control);
         keepDurationsConsistent(control);
+
+        if (control.id.startsWith("k-")) detectPreset();
     });
 
     updateSettingValue(control);
@@ -88,9 +168,6 @@ settingInputs.forEach(control => {
 const resetSettingsButton = document.getElementById("reset-settings");
 
 const defaultSettings = {
-    "k-audio": "0.7",
-    "k-video-cut": "2",
-    "k-video-highlight": "0.7",
     "audio-weight": "0.3",
     "video-weight": "0.7",
     "max-scene-duration": "3",
@@ -98,15 +175,13 @@ const defaultSettings = {
     "max-bestof-duration": "60"
 };
 
-// Réinitialiser les réglages
 if (resetSettingsButton) {
     resetSettingsButton.addEventListener("click", () => {
-        settingInputs.forEach(control => {
-            if (defaultSettings[control.id] !== undefined) {
-                control.value = defaultSettings[control.id];
-                updateSettingValue(control);
-            }
+        Object.entries(defaultSettings).forEach(([id, value]) => {
+            setSetting(id, value);
         });
+
+        applyPreset("equilibre");
     });
 }
 
@@ -115,16 +190,120 @@ if (resetSettingsButton) {
 // GESTION DES FICHIERS VIDÉO
 // --------------------------------------------------
 
-const allowedExtensions = [
-    ".mp4",
-    ".mov",
-    ".avi",
-    ".mkv",
-    ".webm"
-];
+const allowedExtensions = [".mp4", ".mov", ".avi", ".mkv", ".webm"];
 
 let selectedFile = null;
+let fileBlocked = false;
 let isProcessing = false;
+
+detectPreset();
+
+
+function formatDuration(seconds) {
+    const minutes = Math.floor(seconds / 60);
+    const rest = Math.round(seconds % 60);
+
+    if (minutes === 0) return `${rest} s`;
+
+    return `${minutes} min ${String(rest).padStart(2, "0")}`;
+}
+
+
+function showWarning(message, blocking = false) {
+    fileWarning.textContent = message;
+    fileWarning.classList.toggle("blocking", blocking);
+    fileWarning.hidden = false;
+}
+
+function hideWarning() {
+    fileWarning.hidden = true;
+    fileWarning.textContent = "";
+}
+
+
+// Lire durée et résolution de la vidéo dans le navigateur (sans l'envoyer)
+function readVideoMetadata(file) {
+    return new Promise(resolve => {
+        const probe = document.createElement("video");
+        const url = URL.createObjectURL(file);
+        let settled = false;
+
+        const finish = metadata => {
+            if (settled) return;
+
+            settled = true;
+
+            // Arrêter la sonde avant de libérer l'adresse temporaire,
+            // sinon le navigateur continue de charger un fichier disparu.
+            probe.onerror = null;
+            probe.removeAttribute("src");
+            probe.load();
+
+            URL.revokeObjectURL(url);
+            resolve(metadata);
+        };
+
+        probe.preload = "metadata";
+        probe.onloadedmetadata = () => finish({
+            duration: probe.duration,
+            width: probe.videoWidth,
+            height: probe.videoHeight
+        });
+        // Format non lisible par le navigateur (ex. certains MKV/AVI)
+        probe.onerror = () => finish(null);
+        setTimeout(() => finish(null), 5000);
+
+        probe.src = url;
+    });
+}
+
+
+// Prévenir si la vidéo est lourde, bloquer si elle est trop longue
+async function checkVideo(file) {
+    const metadata = await readVideoMetadata(file);
+
+    // L'utilisateur a pu changer de fichier entre-temps
+    if (file !== selectedFile) return;
+
+    const reasons = [];
+
+    if (metadata && Number.isFinite(metadata.duration)) {
+        if (MAX_VIDEO_DURATION > 0 && metadata.duration > MAX_VIDEO_DURATION) {
+            fileBlocked = true;
+            generateButton.disabled = true;
+
+            showWarning(
+                `Cette vidéo dure ${formatDuration(metadata.duration)} : ` +
+                `la limite est de ${formatDuration(MAX_VIDEO_DURATION)}. ` +
+                "Coupe-la ou choisis une vidéo plus courte.",
+                true
+            );
+
+            notice.textContent = "Vidéo trop longue.";
+            return;
+        }
+
+        if (metadata.duration > HEAVY_DURATION) {
+            reasons.push(`longue (${formatDuration(metadata.duration)})`);
+        }
+
+        if (Math.max(metadata.width, metadata.height) >= HEAVY_RESOLUTION) {
+            reasons.push(`en ${metadata.width}×${metadata.height}`);
+        }
+    }
+
+    if (file.size > HEAVY_FILE_SIZE) {
+        reasons.push(`lourde (${(file.size / 1024 / 1024).toFixed(0)} Mo)`);
+    }
+
+    if (reasons.length > 0) {
+        showWarning(
+            `Vidéo ${reasons.join(", ")} : l'envoi et le traitement peuvent ` +
+            "prendre de longues minutes (parfois plus de 20 min sur le serveur " +
+            "gratuit). Laisse la page ouverte pendant la génération."
+        );
+    }
+}
 
 
 // Sélectionner une vidéo
@@ -139,13 +318,13 @@ function setFile(file) {
         return;
     }
 
-    if (file.size > 500 * 1024 * 1024) {
-        notice.textContent =
-            "La vidéo dépasse la limite de 500 Mo.";
+    if (file.size > MAX_FILE_SIZE) {
+        notice.textContent = "La vidéo dépasse la limite de 500 Mo.";
         return;
     }
 
     selectedFile = file;
+    fileBlocked = false;
 
     fileName.textContent =
         `${file.name} · ${(file.size / 1024 / 1024).toFixed(1)} Mo`;
@@ -153,17 +332,12 @@ function setFile(file) {
     fileInfo.hidden = false;
     generateButton.disabled = false;
 
-    notice.textContent =
-        "Vidéo prête. Tu peux lancer la génération.";
+    notice.textContent = "Vidéo prête. Tu peux lancer la génération.";
 
-    result.hidden = true;
-    hideProgress();
+    hideWarning();
+    resetResult();
 
-    resultVideo.pause();
-    resultVideo.removeAttribute("src");
-    resultVideo.load();
-
-    downloadLink.removeAttribute("href");
+    checkVideo(file);
 }
 
 
@@ -172,15 +346,23 @@ function clearFile() {
     if (isProcessing) return;
 
     selectedFile = null;
+    fileBlocked = false;
     input.value = "";
 
     fileInfo.hidden = true;
     generateButton.disabled = true;
 
-    notice.textContent =
-        "Sélectionne une vidéo pour commencer.";
+    notice.textContent = "Sélectionne une vidéo pour commencer.";
 
+    hideWarning();
+    resetResult();
+}
+
+
+function resetResult() {
     result.hidden = true;
+    analysis.hidden = true;
+    analysisGrid.replaceChildren();
     hideProgress();
 
     resultVideo.pause();
@@ -191,7 +373,6 @@ function clearFile() {
 }
 
 
-// Événements de sélection
 input.addEventListener("change", () => {
     setFile(input.files[0]);
 });
@@ -222,9 +403,7 @@ dropZone.addEventListener("drop", event => {
 
     const file = event.dataTransfer.files[0];
 
-    if (!file) return;
-
-    setFile(file);
+    if (file) setFile(file);
 });
 
 
@@ -255,45 +434,23 @@ async function readJsonResponse(response) {
 }
 
 
-// Attendre un certain temps
 function wait(milliseconds) {
-    return new Promise(resolve => {
-        setTimeout(resolve, milliseconds);
-    });
+    return new Promise(resolve => setTimeout(resolve, milliseconds));
 }
 
 
-// --------------------------------------------------
-// JAUGE DE PROGRESSION
-// --------------------------------------------------
-
-const progress = document.getElementById("progress");
-const progressFill = document.getElementById("progress-fill");
-const progressLabel = document.getElementById("progress-label");
-const progressValue = document.getElementById("progress-value");
-
-function setProgress(label, percent) {
-    if (!progress) return;
-
-    const value = Math.max(0, Math.min(100, Math.round(percent || 0)));
-
-    progress.hidden = false;
-    progress.setAttribute("aria-valuenow", String(value));
-    progressFill.style.width = `${value}%`;
-    progressLabel.textContent = label;
-    progressValue.textContent = `${value} %`;
-}
-
-function hideProgress() {
-    if (progress) progress.hidden = true;
-}
+// Erreur spéciale : l'utilisateur a annulé
+class CancelledError extends Error {}
 
 
 // Envoyer la vidéo en suivant le pourcentage transféré
 // (fetch ne permet pas de suivre l'envoi, XMLHttpRequest si).
+let currentUpload = null;
+
 function uploadWithProgress(url, formData, onProgress) {
     return new Promise((resolve, reject) => {
         const request = new XMLHttpRequest();
+        currentUpload = request;
 
         request.open("POST", url);
         request.responseType = "json";
@@ -305,6 +462,7 @@ function uploadWithProgress(url, formData, onProgress) {
         });
 
         request.addEventListener("load", () => {
+            currentUpload = null;
             const data = request.response;
 
             if (!data) {
@@ -323,7 +481,13 @@ function uploadWithProgress(url, formData, onProgress) {
         });
 
         request.addEventListener("error", () => {
+            currentUpload = null;
             reject(new Error("Impossible d'envoyer la vidéo au serveur."));
+        });
+
+        request.addEventListener("abort", () => {
+            currentUpload = null;
+            reject(new CancelledError("Envoi annulé."));
         });
 
         request.send(formData);
@@ -332,13 +496,157 @@ function uploadWithProgress(url, formData, onProgress) {
 
 
 // --------------------------------------------------
+// JAUGE DE PROGRESSION ET TEMPS RESTANT
+// --------------------------------------------------
+
+// Estimation du temps restant à partir de la vitesse d'avancement
+const estimator = {
+    phase: null,
+    startTime: 0,
+    startPercent: 0,
+
+    reset(phase) {
+        this.phase = phase;
+        this.startTime = 0;
+        this.startPercent = 0;
+    },
+
+    remaining(percent) {
+        const now = Date.now();
+
+        // Le chronomètre démarre au premier avancement mesuré
+        if (!this.startTime) {
+            this.startTime = now;
+            this.startPercent = percent;
+            return null;
+        }
+
+        const elapsed = (now - this.startTime) / 1000;
+        const done = percent - this.startPercent;
+
+        // Attendre assez de mesures pour une estimation crédible
+        if (elapsed < 8 || done < 2 || percent >= 100) return null;
+
+        return elapsed / done * (100 - percent);
+    }
+};
+
+function formatRemaining(seconds) {
+    if (seconds < 60) return "moins d'une minute restante";
+
+    return `environ ${Math.round(seconds / 60)} min restantes`;
+}
+
+function setProgress(label, percent) {
+    const value = Math.max(0, Math.min(100, Math.round(percent || 0)));
+
+    if (estimator.phase !== label) estimator.reset(label);
+
+    const remaining = estimator.remaining(value);
+
+    progress.hidden = false;
+    progress.setAttribute("aria-valuenow", String(value));
+    progressFill.style.width = `${value}%`;
+    progressLabel.textContent = remaining === null
+        ? label
+        : `${label} · ${formatRemaining(remaining)}`;
+    progressValue.textContent = `${value} %`;
+}
+
+function hideProgress() {
+    progress.hidden = true;
+    estimator.reset(null);
+}
+
+
+// --------------------------------------------------
+// ANALYSE : GRAPHIQUES ET MINIATURE
+// --------------------------------------------------
+
+function showAnalysis(artifacts) {
+    analysisGrid.replaceChildren();
+
+    if (!Array.isArray(artifacts) || artifacts.length === 0) {
+        analysis.hidden = true;
+        return;
+    }
+
+    artifacts.forEach(artifact => {
+        const figure = document.createElement("figure");
+        const image = document.createElement("img");
+        const caption = document.createElement("figcaption");
+
+        image.src = artifact.url;
+        image.alt = artifact.title;
+        image.loading = "lazy";
+        caption.textContent = artifact.title;
+
+        figure.append(image, caption);
+        analysisGrid.append(figure);
+    });
+
+    analysis.hidden = false;
+}
+
+
+// --------------------------------------------------
+// ANNULATION
+// --------------------------------------------------
+
+let cancelUrl = null;
+let cancelRequested = false;
+
+cancelButton.addEventListener("click", async () => {
+    if (!isProcessing || cancelRequested) return;
+
+    cancelRequested = true;
+    cancelButton.disabled = true;
+    cancelButton.textContent = "Annulation...";
+
+    // Pendant l'envoi : interrompre le transfert
+    if (currentUpload) {
+        currentUpload.abort();
+        return;
+    }
+
+    // Pendant le traitement : prévenir le serveur, la boucle de suivi
+    // s'arrêtera quand il confirmera l'annulation.
+    if (cancelUrl) {
+        try {
+            await fetch(cancelUrl, { method: "POST" });
+            notice.textContent = "Annulation en cours...";
+        } catch {
+            notice.textContent = "Impossible de joindre le serveur pour annuler.";
+            cancelRequested = false;
+            cancelButton.disabled = false;
+            cancelButton.textContent = "Annuler la génération";
+        }
+    }
+});
+
+
+// --------------------------------------------------
 // GÉNÉRATION DU BEST OF EN ARRIÈRE-PLAN
 // --------------------------------------------------
+
+function setControlsLocked(locked) {
+    isProcessing = locked;
+
+    generateButton.disabled = locked || !selectedFile || fileBlocked;
+    input.disabled = locked;
+    removeButton.disabled = locked;
+    presetButtons.forEach(button => { button.disabled = locked; });
+
+    cancelButton.hidden = !locked;
+    cancelButton.disabled = false;
+    cancelButton.textContent = "Annuler la génération";
+}
+
 
 generateButton.addEventListener("click", async () => {
 
     // Éviter les doubles clics
-    if (!selectedFile || isProcessing) return;
+    if (!selectedFile || isProcessing || fileBlocked) return;
 
     // Vérifier les durées avant d'envoyer la vidéo (l'envoi peut être long)
     if (
@@ -350,25 +658,19 @@ generateButton.addEventListener("click", async () => {
         return;
     }
 
-    isProcessing = true;
-
-    generateButton.disabled = true;
-    input.disabled = true;
-    removeButton.disabled = true;
+    cancelUrl = null;
+    cancelRequested = false;
+    setControlsLocked(true);
 
     buttonLabel.textContent = "ENVOI DE LA VIDÉO...";
-
-    notice.textContent =
-        "Envoi de ta vidéo au serveur...";
+    notice.textContent = "Envoi de ta vidéo au serveur...";
 
     result.hidden = true;
+    analysis.hidden = true;
 
     const formData = new FormData();
-
-    // Ajouter la vidéo
     formData.append("video", selectedFile);
 
-    // Ajouter les réglages
     document.querySelectorAll(".settings input").forEach(control => {
         formData.append(control.name, control.value);
     });
@@ -393,11 +695,15 @@ generateButton.addEventListener("click", async () => {
             );
         }
 
-        // La vidéo est reçue et le traitement a démarré.
-        buttonLabel.textContent = "ANALYSE EN COURS...";
+        cancelUrl = data.cancel_url || null;
 
-        notice.textContent =
-            "Vidéo reçue. Analyse du mouvement et du son...";
+        // Annulation cliquée pendant les dernières secondes de l'envoi
+        if (cancelRequested && cancelUrl) {
+            await fetch(cancelUrl, { method: "POST" }).catch(() => {});
+        }
+
+        buttonLabel.textContent = "ANALYSE EN COURS...";
+        notice.textContent = "Vidéo reçue. Analyse du mouvement et du son...";
 
         setProgress("Traitement", 0);
 
@@ -412,7 +718,6 @@ generateButton.addEventListener("click", async () => {
 
         while (!completed) {
 
-            // Attendre 2,5 secondes entre les vérifications
             await wait(2500);
 
             let statusData;
@@ -446,33 +751,26 @@ generateButton.addEventListener("click", async () => {
                 throw pollError;
             }
 
-
-            // Mettre à jour la jauge avec l'avancement du serveur
-            if (typeof statusData.progress === "number") {
-                setProgress("Traitement", statusData.progress);
-            }
-
-            // La tâche est en attente
             if (statusData.status === "queued") {
 
                 buttonLabel.textContent = "EN ATTENTE...";
+                setProgress("En attente", 0);
 
                 notice.textContent =
                     statusData.message ||
                     "Ta vidéo attend le début de l'analyse.";
 
-
-            // La tâche est en cours
             } else if (statusData.status === "processing") {
 
                 buttonLabel.textContent = "ANALYSE EN COURS...";
+                setProgress("Traitement", statusData.progress);
 
-                notice.textContent =
-                    statusData.message ||
-                    "Analyse du mouvement et du son, puis montage automatique. Cela peut prendre plusieurs minutes.";
+                if (!cancelRequested) {
+                    notice.textContent =
+                        statusData.message ||
+                        "Analyse du mouvement et du son, puis montage automatique.";
+                }
 
-
-            // La génération est terminée
             } else if (statusData.status === "completed") {
 
                 if (!statusData.preview_url || !statusData.download_url) {
@@ -481,29 +779,25 @@ generateButton.addEventListener("click", async () => {
                     );
                 }
 
-                // Charger la vidéo générée
-                resultVideo.src = statusData.preview_url;
+                setProgress("Traitement", 100);
 
-                // Ajouter le lien de téléchargement
+                resultVideo.src = statusData.preview_url;
                 downloadLink.href = statusData.download_url;
 
-                // Afficher le résultat
+                showAnalysis(statusData.artifacts);
                 result.hidden = false;
 
                 notice.textContent =
                     "Ton Best Of est prêt. Tu peux le regarder ou le télécharger.";
 
-                buttonLabel.textContent = "GÉNÉRATION TERMINÉE";
-
-                result.scrollIntoView({
-                    behavior: "smooth",
-                    block: "start"
-                });
+                result.scrollIntoView({ behavior: "smooth", block: "start" });
 
                 completed = true;
 
+            } else if (statusData.status === "cancelled") {
 
-            // La génération a échoué
+                throw new CancelledError("Génération annulée.");
+
             } else if (statusData.status === "failed") {
 
                 throw new Error(
@@ -511,39 +805,25 @@ generateButton.addEventListener("click", async () => {
                     "La génération a échoué. Consulte les logs du serveur."
                 );
 
-
-            // État inconnu
             } else {
 
-                throw new Error(
-                    statusData.message ||
-                    "État de génération inconnu."
-                );
+                throw new Error(statusData.message || "État de génération inconnu.");
             }
         }
 
     } catch (error) {
 
-        console.error(
-            "Erreur pendant la génération du Best Of :",
-            error
-        );
+        if (!(error instanceof CancelledError)) {
+            console.error("Erreur pendant la génération du Best Of :", error);
+        }
 
-        notice.textContent =
-            error.message ||
-            "Une erreur est survenue. Réessaie.";
+        notice.textContent = error.message || "Une erreur est survenue. Réessaie.";
 
         hideProgress();
 
     } finally {
 
-        // Réactiver les contrôles
-        isProcessing = false;
-
-        generateButton.disabled = !selectedFile;
-        input.disabled = false;
-        removeButton.disabled = false;
-
+        setControlsLocked(false);
         buttonLabel.textContent = "GÉNÉRER MON BEST OF";
     }
 });

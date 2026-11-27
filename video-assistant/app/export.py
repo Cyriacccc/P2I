@@ -105,20 +105,33 @@ def export_best_of(
             errors="replace",
         )
 
-        # ffmpeg écrit des lignes « clé=valeur », dont out_time_us
-        # (durée déjà encodée, en microsecondes).
-        for line in process.stdout:
-            key, _, value = line.strip().partition("=")
+        try:
+            # ffmpeg écrit des lignes « clé=valeur », dont out_time_us
+            # (durée déjà encodée, en microsecondes).
+            for line in process.stdout:
+                key, _, value = line.strip().partition("=")
 
-            if (
-                key == "out_time_us"
-                and progress_callback is not None
-                and total_seconds > 0
-                and value.isdigit()
-            ):
-                progress_callback(int(value) / 1_000_000 / total_seconds)
+                if (
+                    key == "out_time_us"
+                    and progress_callback is not None
+                    and total_seconds > 0
+                    and value.isdigit()
+                ):
+                    progress_callback(int(value) / 1_000_000 / total_seconds)
 
-        process.stdout.close()
+        except BaseException:
+            # Annulation ou erreur : arrêter ffmpeg et supprimer le fichier partiel
+            process.kill()
+            process.wait()
+
+            if output_path.exists():
+                output_path.unlink()
+
+            raise
+
+        finally:
+            process.stdout.close()
+
         returncode = process.wait()
 
         error_file.seek(0)

@@ -6,7 +6,7 @@ import numpy as np
 from app.analyze_audio import compute_audio_scores
 from app.export import export_best_of
 from app.thumbnail import generate_thumbnail
-from app.utils import normalize_signal, moving_average
+from app.utils import normalize_signal
 from app.video_analysis import (
     compute_motion_scores,
     detect_scene_cuts,
@@ -28,14 +28,12 @@ VIDEO_WEIGHT = 0.7
 MIN_CUT_GAP_SECONDS = 0.5
 MIN_HIGHLIGHT_DURATION_SECONDS = 0.5
 MAX_SCENE_DURATION_SECONDS = 3.0
-MIN_BESTOF_RATIO = 0.2
 MIN_BESTOF_MOMENTS = 5
 MERGE_GAP_SECONDS = 1.0
 
-PLOT_WINDOW_SIZE = 7
+SMOOTHING_WINDOW_SIZE = 7
 
 CSV_FILENAME = "scene_cuts.csv"
-THUMBNAIL_FILENAME = "thumbnail.png"
 
 
 # AFFICHAGE DES STATISTIQUES
@@ -201,12 +199,13 @@ def analyze_video(
         motion_array,
         fps,
         k_video_cut=k_video_cut,
+        min_gap_seconds=MIN_CUT_GAP_SECONDS,
     )
 
     scene_segments = build_scene_segments(
-    scene_cuts,
-    fps,
-    max_scene_duration=max_scene_duration,
+        scene_cuts,
+        fps,
+        max_scene_duration=max_scene_duration,
     )
 
     print("✅ Analyse terminée")
@@ -217,47 +216,14 @@ def analyze_video(
         mean_audio, std_audio, k_audio, audio_threshold, audio_peaks
     )
 
-    # 6. Export CSV
-    base_path = Path(__file__).resolve().parent.parent
-
-    if artifacts_dir is None:
-       artifacts_dir = base_path / "outputs"
-    else:
-       artifacts_dir = Path(artifacts_dir)
-
-    artifacts_dir.mkdir(parents=True, exist_ok=True)
-    # Les fichiers annexes (CSV, graphiques) ne doivent jamais faire
-    # échouer la génération du Best Of.
-    try:
-        export_scene_cuts_csv(artifacts_dir, scene_cuts, motion_array, fps)
-
-        # 7. Génération des graphiques
-        save_motion_plot(artifacts_dir, motion_norm, threshold, scene_cuts)
-        save_audio_plot(
-            artifacts_dir, audio_norm, audio_threshold, audio_peaks
-        )
-
-        smoothed_motion = moving_average(
-            combined_array,
-            window_size=PLOT_WINDOW_SIZE,
-        )
-        dynamic_threshold = (
-            np.mean(smoothed_motion)
-            + k_video_highlight * np.std(smoothed_motion)
-        )
-
-        save_combined_plot(artifacts_dir, smoothed_motion, dynamic_threshold)
-
-    except Exception as error:
-        print(f"⚠️ Fichiers d'analyse non générés : {error!r}", flush=True)
-
-    # 8. Détection des moments forts
+    # 6. Détection des moments forts
     report("Détection des moments forts...", 70)
     moments, smoothed_motion, dynamic_threshold = detect_highlights(
         combined_array,
         fps,
         k_video_highlight=k_video_highlight,
         min_duration_seconds=MIN_HIGHLIGHT_DURATION_SECONDS,
+        window_size=SMOOTHING_WINDOW_SIZE,
     )
 
     print("\n🧠 ANALYSE FUSION")
@@ -268,7 +234,7 @@ def analyze_video(
     for start, end, score in moments:
         print(f"- {start/fps:.2f}s → {end/fps:.2f}s | {score:.2f}")
 
-    # 9. Sélection des segments du Best Of
+    # 7. Sélection des segments du Best Of
     (
         selected_moments,
         video_duration,
@@ -292,7 +258,37 @@ def analyze_video(
         current_duration,
     )
 
-    # 10. Export du Best Of
+    # 8. Fichiers d'analyse : CSV et graphiques.
+    # Le score lissé et le seuil viennent directement de detect_highlights
+    # (calculés une seule fois). Ces fichiers ne doivent jamais faire
+    # échouer la génération du Best Of.
+    if artifacts_dir is None:
+        artifacts_dir = Path(__file__).resolve().parent.parent / "outputs"
+    else:
+        artifacts_dir = Path(artifacts_dir)
+
+    artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        export_scene_cuts_csv(artifacts_dir, scene_cuts, motion_array, fps)
+        save_motion_plot(
+            artifacts_dir, motion_norm, threshold, scene_cuts, fps=fps
+        )
+        save_audio_plot(
+            artifacts_dir, audio_norm, audio_threshold, audio_peaks, fps=fps
+        )
+        save_combined_plot(
+            artifacts_dir,
+            smoothed_motion,
+            dynamic_threshold,
+            fps=fps,
+            selected_segments=selected_moments,
+        )
+
+    except Exception as error:
+        print(f"⚠️ Fichiers d'analyse non générés : {error!r}", flush=True)
+
+    # 9. Export du Best Of
     # (75 → 100 %)
     report("Montage et encodage du Best Of...", 75)
     output_path = export_best_of(
@@ -304,7 +300,7 @@ def analyze_video(
         progress_callback=stage(75, 99),
     )
 
-    # 11. Génération de la miniature
+    # 10. Génération de la miniature
     if len(moments) > 0:
         try:
             generate_thumbnail(

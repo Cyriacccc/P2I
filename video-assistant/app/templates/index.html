@@ -5,9 +5,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>FRAME — AI Video Editor</title>
+  <link rel="icon" type="image/svg+xml" href="{{ static_url('favicon.svg') }}">
   <link rel="stylesheet" href="{{ static_url('style.css') }}">
 </head>
-<body>
+<body data-max-video-duration="{{ max_video_duration }}">
   <header class="topbar">
     <a class="brand" href="/">FRAME<span>.</span></a>
     <div class="status"><span class="dot"></span> AI VIDEO STUDIO</div>
@@ -42,12 +43,36 @@
         <span id="file-name"></span>
         <button id="remove-file" type="button" aria-label="Retirer la vidéo">×</button>
       </div>
+
+      <p class="file-warning" id="file-warning" role="alert" hidden></p>
             <!-- RÉGLAGES DE L'ANALYSE -->
       <section class="settings">
         <div class="section-heading">
           <span>02 / SETTINGS</span>
           <span class="muted">CUSTOMIZE YOUR CUT</span>
         </div>
+
+        <!-- PRÉRÉGLAGES -->
+        <div class="presets" role="radiogroup" aria-label="Préréglage de détection">
+          <button type="button" class="preset" data-preset="sensible" role="radio" aria-checked="false">
+            <strong>Sensible</strong>
+            <span>Plus de moments retenus</span>
+          </button>
+          <button type="button" class="preset" data-preset="equilibre" role="radio" aria-checked="true">
+            <strong>Équilibré</strong>
+            <span>Réglage recommandé</span>
+          </button>
+          <button type="button" class="preset" data-preset="strict" role="radio" aria-checked="false">
+            <strong>Strict</strong>
+            <span>Seulement les temps forts</span>
+          </button>
+        </div>
+        <p class="preset-custom" id="preset-custom" hidden>
+          Réglages personnalisés
+        </p>
+
+        <details class="advanced">
+          <summary>Réglages avancés</summary>
 
         <div class="setting">
           <label for="k-audio">
@@ -148,6 +173,8 @@
           >
         </div>
         
+        </details>
+
 <div class="setting">
   <label for="min-bestof-duration">
     Durée minimale du Best Of
@@ -210,6 +237,10 @@
         </div>
       </div>
 
+      <button type="button" class="cancel-button" id="cancel-button" hidden>
+        Annuler la génération
+      </button>
+
       <p class="notice" id="notice" role="status">
         Sélectionne une vidéo pour commencer.
       </p>
@@ -223,6 +254,14 @@
         <a class="download-button" id="download-link" href="#">
           Télécharger mon Best Of ↓
         </a>
+
+        <div class="analysis" id="analysis" hidden>
+          <div class="section-heading">
+            <span>03 / ANALYSIS</span>
+            <span class="muted">HOW THE CUT WAS MADE</span>
+          </div>
+          <div class="analysis-grid" id="analysis-grid"></div>
+        </div>
       </section>
     </section>
   </main>

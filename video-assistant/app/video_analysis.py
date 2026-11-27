@@ -160,7 +160,7 @@ def compute_motion_scores(video_path, progress_callback=None):
     return motion_array, fps, frame_count
 
 # Détecte les coupures de scène à partir des pics du signal de mouvement
-def detect_scene_cuts(motion_array, fps, k_video_cut=2.0):
+def detect_scene_cuts(motion_array, fps, k_video_cut=2.0, min_gap_seconds=0.5):
     # Normalisation du signal pour rendre le seuil plus robuste
     motion_norm = normalize_signal(motion_array)
 
@@ -171,7 +171,7 @@ def detect_scene_cuts(motion_array, fps, k_video_cut=2.0):
     raw_cuts = np.where(motion_norm > threshold)[0]
 
     scene_cuts = []
-    min_gap = int(fps * 0.5) # écart minimal entre deux coupures
+    min_gap = int(fps * min_gap_seconds)  # écart minimal entre deux coupures
     last_cut = -min_gap
 
     # Filtre les coupures trop proches pour éviter les doublons

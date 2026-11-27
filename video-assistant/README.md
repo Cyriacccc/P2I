@@ -8,8 +8,10 @@ Video Assistant est un projet Python qui analyse une vidéo afin d'identifier de
 - Analyse des mouvements et détection de scènes.
 - Analyse audio et fusion des indicateurs pour sélectionner des moments.
 - Génération automatique d'une vidéo Best Of.
+- Préréglages Sensible / Équilibré / Strict, réglages avancés repliables.
+- Jauge de progression avec estimation du temps restant, annulation possible.
 - Prévisualisation et téléchargement du résultat.
-- Génération de graphiques et d'une miniature.
+- Graphiques d'analyse (passages retenus surlignés) et miniature affichés sous le résultat.
 
 ## Technologies
 
@@ -95,7 +97,11 @@ Variables d'environnement facultatives :
 
 - `EXPORT_PRESET` (défaut `veryfast`) et `EXPORT_THREADS` (défaut `1`) : encodage du Best Of.
 - `DECODE_THREADS` (défaut `1`) : fils de décodage pour l'analyse.
+- `EXPORT_MAX_SIZE` (défaut `1280`) : plus grand côté du Best Of exporté (`1920` pour du 1080p).
 - `JOB_RETENTION_HOURS` (défaut `6`) : durée de conservation des vidéos générées.
+- `MAX_VIDEO_DURATION_SECONDS` (défaut `600`) : durée maximale d'une vidéo envoyée (`0` = sans limite).
+- `APP_PASSWORD` (vide par défaut) : si défini, le navigateur demande ce mot de passe
+  (avec n'importe quel identifiant) avant d'ouvrir le site.
 
 Sur l'offre gratuite (512 Mo de RAM, CPU partagé), le traitement est lent :
 privilégier des vidéos courtes. Si le serveur est arrêté par manque de

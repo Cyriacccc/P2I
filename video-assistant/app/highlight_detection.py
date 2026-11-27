@@ -2,9 +2,15 @@ import numpy as np
 from app.utils import moving_average, merge_close_segments
 
 # Détection des moments forts basés sur le score fusionné
-def detect_highlights(combined_array, fps, k_video_highlight=0.7, min_duration_seconds=0.5):
+def detect_highlights(
+    combined_array,
+    fps,
+    k_video_highlight=0.7,
+    min_duration_seconds=0.5,
+    window_size=7,
+):
     # Lissage du signal pour réduire le bruit et éviter les faux pics
-    smoothed_motion = moving_average(combined_array, window_size=7)
+    smoothed_motion = moving_average(combined_array, window_size=window_size)
 
     # Calcul d'un seuil dynamique basé sur la moyenne et l'écart-type du signal lissé
     dynamic_threshold = np.mean(smoothed_motion) + k_video_highlight * np.std(smoothed_motion)
@@ -45,7 +51,6 @@ def select_bestof_segments(
     scene_segments,
     fps,
     frame_count,
-    min_bestof_ratio=0.2,
     min_moments=5,
     merge_gap_seconds=1.0,
     min_bestof_duration=30.0,

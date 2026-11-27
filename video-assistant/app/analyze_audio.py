@@ -75,6 +75,9 @@ def compute_audio_scores(
 
     finally:
         process.stdout.close()
+        # Arrête ffmpeg s'il tourne encore (ex. annulation)
+        if process.poll() is None:
+            process.kill()
         process.wait()
 
     if not audio_scores:
