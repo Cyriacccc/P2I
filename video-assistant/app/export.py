@@ -13,6 +13,38 @@ EXPORT_THREADS = os.environ.get("EXPORT_THREADS", "1")
 # Plus grand côté de la vidéo exportée (1280 = 720p en paysage).
 EXPORT_MAX_SIZE = int(os.environ.get("EXPORT_MAX_SIZE", "1280"))
 
+# Durée du fondu sonore appliqué à chaque raccord (évite les « clics »)
+AUDIO_FADE_SECONDS = 0.08
+
+# Recadrage centré selon le format demandé (iw/ih : taille d'origine)
+OUTPUT_FORMATS = {
+    "original": None,
+    "vertical": "crop=w='min(iw\\,ih*9/16)':h='min(ih\\,iw*16/9)'",
+    "square": "crop=w='min(iw\\,ih)':h='min(iw\\,ih)'",
+}
+
+
+def audio_fade_expression(segments, fade=AUDIO_FADE_SECONDS):
+    """
+    Expression ffmpeg du volume : 1 partout, avec une descente puis une
+    remontée très courtes autour de chaque raccord du Best Of (et au début
+    et à la fin). Les temps sont ceux de la vidéo montée.
+    """
+    total = sum(end - start for start, end in segments)
+
+    factors = [
+        f"min(1\\,t/{fade})",
+        f"min(1\\,max(0\\,{total:.3f}-t)/{fade})",
+    ]
+
+    elapsed = 0.0
+
+    for start, end in segments[:-1]:
+        elapsed += end - start
+        factors.append(f"min(1\\,abs(t-{elapsed:.3f})/{fade})")
+
+    return "*".join(factors)
+
 
 def export_best_of(
     video_path,
@@ -21,6 +53,7 @@ def export_best_of(
     fps=30.0,
     has_audio=True,
     progress_callback=None,
+    output_format="original",
 ):
     """
     Génère un Best Of à partir des segments sélectionnés (en frames).
@@ -55,10 +88,13 @@ def export_best_of(
         f"between(t\\,{start:.3f}\\,{end:.3f})" for start, end in segments
     )
 
+    crop = OUTPUT_FORMATS.get(output_format)
+
     video_filter = (
         f"select='{condition}',"
         "setpts=N/FRAME_RATE/TB,"
-        f"scale=w='min(iw\\,{EXPORT_MAX_SIZE})':h='min(ih\\,{EXPORT_MAX_SIZE})'"
+        + (f"{crop}," if crop else "")
+        + f"scale=w='min(iw\\,{EXPORT_MAX_SIZE})':h='min(ih\\,{EXPORT_MAX_SIZE})'"
         ":force_original_aspect_ratio=decrease:force_divisible_by=2,"
         "format=yuv420p"
     )
@@ -76,7 +112,10 @@ def export_best_of(
 
     if has_audio:
         command += [
-            "-af", f"aselect='{condition}',asetpts=N/SR/TB",
+            "-af", (
+                f"aselect='{condition}',asetpts=N/SR/TB,"
+                f"volume='{audio_fade_expression(segments)}':eval=frame"
+            ),
             "-c:a", "aac",
             "-b:a", "128k",
         ]

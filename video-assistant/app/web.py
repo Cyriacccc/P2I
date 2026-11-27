@@ -20,7 +20,8 @@ from flask import (
 )
 from werkzeug.utils import secure_filename
 
-from app.analyze_video import analyze_video
+from app.analyze_video import PLAN_FILENAME, analyze_video
+from app.export import OUTPUT_FORMATS, export_best_of
 from app.video_analysis import read_video_metadata
 
 
@@ -263,6 +264,7 @@ def process_video(job_id, input_path, settings):
 
     artifacts_dir = OUTPUT_DIR / job_id
     output_path = OUTPUT_DIR / f"{job_id}.mp4"
+    succeeded = False
 
     try:
         job = read_job(job_id)
@@ -308,6 +310,7 @@ def process_video(job_id, input_path, settings):
             min_bestof_duration=settings["min_bestof_duration"],
             max_bestof_duration=settings["max_bestof_duration"],
             progress_callback=on_progress,
+            output_format=settings.get("output_format", "original"),
         )
 
         # Récupérer le chemin retourné par l'algorithme.
@@ -340,11 +343,13 @@ def process_video(job_id, input_path, settings):
             status="completed",
             message="Ton Best Of est prêt !",
             progress=100,
-            preview_url=f"/api/preview/{job_id}",
-            download_url=f"/api/download/{job_id}",
             artifacts=artifacts,
+            plan=read_plan(artifacts_dir),
+            output_format=settings.get("output_format", "original"),
+            **result_urls(job_id),
         )
 
+        succeeded = True
         app.logger.info("[%s] Best Of créé : %s", job_id, output_path)
 
     except JobCancelled:
@@ -370,8 +375,109 @@ def process_video(job_id, input_path, settings):
         )
 
     finally:
-        # Supprimer la vidéo source temporaire.
-        remove_file(input_path)
+        # La vidéo source est gardée après un succès (pour refaire le
+        # montage à la main) et supprimée avec le reste à la fin de la
+        # durée de conservation. Sinon, elle est supprimée tout de suite.
+        if not succeeded:
+            remove_file(input_path)
+
+
+def result_urls(job_id):
+    """Liens du résultat ; ?v= force le navigateur à recharger après un remontage."""
+    version = int(time.time())
+
+    return {
+        "preview_url": f"/api/preview/{job_id}?v={version}",
+        "download_url": f"/api/download/{job_id}?v={version}",
+    }
+
+
+def read_plan(artifacts_dir):
+    try:
+        with open(artifacts_dir / PLAN_FILENAME, encoding="utf-8") as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return None
+
+
+def source_path(job_id):
+    """Vidéo source gardée pour une tâche (ou None si elle a expiré)."""
+    matches = list(UPLOAD_DIR.glob(f"{job_id}.*"))
+    return matches[0] if matches else None
+
+
+def process_reexport(job_id, segments, output_format):
+    """Refait uniquement le montage avec les extraits choisis à la main."""
+    try:
+        source = source_path(job_id)
+
+        if source is None:
+            raise FileNotFoundError("La vidéo source a expiré.")
+
+        job = read_job(job_id) or {}
+        has_audio = (job.get("plan") or {}).get("has_audio", True)
+
+        update_job(
+            job_id,
+            status="processing",
+            message="Nouveau montage avec ta sélection...",
+            progress=0,
+        )
+
+        def on_progress(fraction):
+            job = update_job(job_id, progress=round(99 * min(max(fraction, 0), 1)))
+
+            if job is None or job.get("cancel_requested"):
+                raise JobCancelled()
+
+        # Les extraits sont en secondes : fps=1 les passe tels quels.
+        export_best_of(
+            source,
+            segments,
+            output_name=f"{job_id}.mp4",
+            fps=1.0,
+            has_audio=has_audio,
+            progress_callback=on_progress,
+            output_format=output_format,
+        )
+
+        # Mémoriser la sélection dans le plan affiché par l'interface
+        plan = job.get("plan") or {}
+
+        for candidate in plan.get("candidates", []):
+            candidate["selected"] = any(
+                abs(candidate["start"] - start) < 1e-3
+                and abs(candidate["end"] - end) < 1e-3
+                for start, end in segments
+            )
+
+        update_job(
+            job_id,
+            status="completed",
+            message="Nouveau montage prêt !",
+            progress=100,
+            plan=plan,
+            output_format=output_format,
+            **result_urls(job_id),
+        )
+
+    except JobCancelled:
+        update_job(
+            job_id,
+            status="cancelled",
+            message="Nouveau montage annulé.",
+            cancel_requested=False,
+        )
+
+    except Exception as error:
+        app.logger.exception("[%s] Échec du remontage", job_id)
+
+        update_job(
+            job_id,
+            status="failed",
+            message=f"Le nouveau montage a échoué : {error}",
+            error=repr(error),
+        )
 
 
 # --------------------------------------------------
@@ -442,6 +548,11 @@ def read_settings(form):
             "La durée maximale doit être supérieure "
             "ou égale à la durée minimale."
         )
+
+    settings["output_format"] = form.get("output_format", "original")
+
+    if settings["output_format"] not in OUTPUT_FORMATS:
+        return None, "Format de sortie inconnu."
 
     return settings, None
 
@@ -584,6 +695,78 @@ def cancel_job(job_id):
     app.logger.info("[%s] Annulation demandée", job_id)
 
     return jsonify({"status": "cancelling"}), 202
+
+
+# --------------------------------------------------
+# REFAIRE LE MONTAGE AVEC UNE SÉLECTION MANUELLE
+# --------------------------------------------------
+
+MAX_REEXPORT_SEGMENTS = 200
+
+
+@app.route("/api/reexport/<job_id>", methods=["POST"])
+def reexport_job(job_id):
+
+    if not valid_job_id(job_id):
+        return jsonify({"error": "Identifiant invalide."}), 400
+
+    job = read_job(job_id)
+
+    if job is None:
+        return jsonify({"error": "Tâche introuvable."}), 404
+
+    if job.get("status") != "completed":
+        return jsonify({
+            "error": "Le Best Of doit être terminé avant de refaire le montage."
+        }), 409
+
+    if source_path(job_id) is None:
+        return jsonify({
+            "error": "La vidéo source a expiré : relance une génération."
+        }), 410
+
+    data = request.get_json(silent=True) or {}
+    duration = (job.get("plan") or {}).get("video_duration", 0)
+
+    # Valider les extraits : nombres, dans la vidéo, triés, sans chevauchement
+    try:
+        segments = sorted(
+            (float(start), float(end))
+            for start, end in data.get("segments", [])
+        )
+    except (TypeError, ValueError):
+        return jsonify({"error": "Extraits invalides."}), 400
+
+    if not segments or len(segments) > MAX_REEXPORT_SEGMENTS:
+        return jsonify({"error": "Choisis au moins un extrait."}), 400
+
+    for index, (start, end) in enumerate(segments):
+        if not (0 <= start < end <= duration + 0.5):
+            return jsonify({"error": "Extrait hors de la vidéo."}), 400
+
+        if index and start < segments[index - 1][1]:
+            return jsonify({"error": "Des extraits se chevauchent."}), 400
+
+    output_format = data.get("output_format", job.get("output_format", "original"))
+
+    if output_format not in OUTPUT_FORMATS:
+        return jsonify({"error": "Format de sortie inconnu."}), 400
+
+    update_job(
+        job_id,
+        status="queued",
+        message="Nouveau montage en attente...",
+        progress=0,
+        cancel_requested=False,
+    )
+
+    executor.submit(process_reexport, job_id, segments, output_format)
+
+    return jsonify({
+        "success": True,
+        "status_url": url_for("job_status", job_id=job_id),
+        "cancel_url": url_for("cancel_job", job_id=job_id),
+    }), 202
 
 
 # --------------------------------------------------

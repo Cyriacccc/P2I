@@ -17,6 +17,12 @@ from app.utils import normalize_signal
 # normalisés ensuite, la détection reste équivalente.
 ANALYSIS_WIDTH = 640
 ANALYSIS_HEIGHT = 360
+
+# Images par seconde analysées. Pour repérer des moments forts, 12 images/s
+# suffisent largement et l'analyse est 2 à 5 fois plus rapide qu'en
+# décodant toutes les images (24 à 60 par seconde). Le montage final,
+# lui, utilise toujours toutes les images de la vidéo d'origine.
+ANALYSIS_FPS = float(os.environ.get("ANALYSIS_FPS", "12"))
 DECODE_THREADS = os.environ.get("DECODE_THREADS", "1")
 
 
@@ -92,16 +98,21 @@ def gray_histogram(gray):
 
 # Calcule un score de mouvement pour chaque frame de la vidéo
 def compute_motion_scores(video_path, progress_callback=None):
-    fps, frame_count = read_video_metadata(video_path)
+    source_fps, source_frame_count = read_video_metadata(video_path)
 
     # Vérifie que la vidéo peut bien être ouverte
-    if fps is None:
+    if source_fps is None:
         print("❌ Impossible d'ouvrir la vidéo")
         return None, None, None
 
+    fps = min(source_fps, ANALYSIS_FPS) if ANALYSIS_FPS > 0 else source_fps
+
+    # Nombre d'images attendues à la cadence d'analyse
+    frame_count = int(source_frame_count * fps / source_fps)
+
     print("📊 Analyse en cours...", flush=True)
-    print(f"Frames totales : {frame_count}")
-    print(f"FPS : {fps}")
+    print(f"Frames à analyser : {frame_count}")
+    print(f"FPS source : {source_fps} | FPS d'analyse : {fps}")
 
     frames = iter_gray_frames(video_path, fps)
 

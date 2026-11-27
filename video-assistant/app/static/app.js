@@ -182,6 +182,11 @@ if (resetSettingsButton) {
         });
 
         applyPreset("equilibre");
+
+        const original = document.querySelector(
+            "input[name='output_format'][value='original']"
+        );
+        if (original) original.checked = true;
     });
 }
 
@@ -362,6 +367,7 @@ function clearFile() {
 function resetResult() {
     result.hidden = true;
     analysis.hidden = true;
+    document.getElementById("editor").hidden = true;
     analysisGrid.replaceChildren();
     hideProgress();
 
@@ -619,15 +625,17 @@ cancelButton.addEventListener("click", async () => {
             notice.textContent = "Impossible de joindre le serveur pour annuler.";
             cancelRequested = false;
             cancelButton.disabled = false;
-            cancelButton.textContent = "Annuler la génération";
+            cancelButton.textContent = "Annuler";
         }
     }
 });
 
 
 // --------------------------------------------------
-// GÉNÉRATION DU BEST OF EN ARRIÈRE-PLAN
+// VERROUILLAGE DE L'INTERFACE PENDANT UN TRAITEMENT
 // --------------------------------------------------
+
+const reexportButton = document.getElementById("reexport-button");
 
 function setControlsLocked(locked) {
     isProcessing = locked;
@@ -639,9 +647,353 @@ function setControlsLocked(locked) {
 
     cancelButton.hidden = !locked;
     cancelButton.disabled = false;
-    cancelButton.textContent = "Annuler la génération";
+    cancelButton.textContent = "Annuler";
+
+    updateEditorSummary();
 }
 
+
+// --------------------------------------------------
+// SUIVI D'UNE TÂCHE SUR LE SERVEUR
+// --------------------------------------------------
+
+// Interroge le serveur jusqu'à la fin de la tâche et renvoie son état final.
+async function pollJob(statusUrl, progressLabelText) {
+    let pollFailures = 0;
+    const MAX_POLL_FAILURES = 10;
+
+    while (true) {
+
+        await wait(2500);
+
+        let statusData;
+
+        try {
+            const statusResponse = await fetch(statusUrl, {
+                method: "GET",
+                cache: "no-store"
+            });
+
+            // Erreur passagère du proxy de l'hébergeur (502/503/504) :
+            // on réessaie au lieu d'abandonner la génération.
+            if ([502, 503, 504].includes(statusResponse.status)) {
+                throw new Error(`HTTP ${statusResponse.status}`);
+            }
+
+            statusData = await readJsonResponse(statusResponse);
+            pollFailures = 0;
+
+        } catch (pollError) {
+            if (pollError instanceof TypeError || /^HTTP 50[234]$/.test(pollError.message)) {
+                pollFailures += 1;
+
+                if (pollFailures <= MAX_POLL_FAILURES) {
+                    notice.textContent =
+                        "Connexion au serveur perdue, nouvelle tentative...";
+                    continue;
+                }
+            }
+
+            throw pollError;
+        }
+
+        if (statusData.status === "queued") {
+
+            buttonLabel.textContent = "EN ATTENTE...";
+            setProgress("En attente", 0);
+
+            notice.textContent =
+                statusData.message || "Ta vidéo attend le début de l'analyse.";
+
+        } else if (statusData.status === "processing") {
+
+            buttonLabel.textContent = "TRAITEMENT EN COURS...";
+            setProgress(progressLabelText, statusData.progress);
+
+            if (!cancelRequested) {
+                notice.textContent =
+                    statusData.message ||
+                    "Analyse du mouvement et du son, puis montage automatique.";
+            }
+
+        } else if (statusData.status === "completed") {
+
+            if (!statusData.preview_url || !statusData.download_url) {
+                throw new Error(
+                    "Le Best Of est terminé, mais les liens du résultat sont manquants."
+                );
+            }
+
+            setProgress(progressLabelText, 100);
+            return statusData;
+
+        } else if (statusData.status === "cancelled") {
+
+            throw new CancelledError(statusData.message || "Génération annulée.");
+
+        } else if (statusData.status === "failed") {
+
+            throw new Error(
+                statusData.message ||
+                "La génération a échoué. Consulte les logs du serveur."
+            );
+
+        } else {
+
+            throw new Error(statusData.message || "État de génération inconnu.");
+        }
+    }
+}
+
+
+// --------------------------------------------------
+// AFFICHAGE DU RÉSULTAT
+// --------------------------------------------------
+
+let currentJob = null;
+
+function showResult(statusData, jobId, scroll = true) {
+    currentJob = { id: jobId, outputFormat: statusData.output_format || "original" };
+
+    resultVideo.src = statusData.preview_url;
+    downloadLink.href = statusData.download_url;
+
+    if (statusData.artifacts) showAnalysis(statusData.artifacts);
+    showEditor(statusData.plan);
+
+    result.hidden = false;
+
+    notice.textContent =
+        "Ton Best Of est prêt. Tu peux le regarder, le télécharger " +
+        "ou ajuster les extraits plus bas.";
+
+    if (scroll) result.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+
+// --------------------------------------------------
+// ÉDITEUR : CHOIX MANUEL DES EXTRAITS
+// --------------------------------------------------
+
+const editor = document.getElementById("editor");
+const timeline = document.getElementById("timeline");
+const timelineEnd = document.getElementById("timeline-end");
+const selectionSummary = document.getElementById("selection-summary");
+
+let editorClips = [];
+
+function formatSeconds(seconds) {
+    return `${seconds.toFixed(1).replace(".", ",")} s`;
+}
+
+function showEditor(plan) {
+    timeline.replaceChildren();
+    editorClips = [];
+
+    if (!plan || !Array.isArray(plan.candidates) || plan.candidates.length === 0) {
+        editor.hidden = true;
+        return;
+    }
+
+    const duration = plan.video_duration || 1;
+
+    plan.candidates.forEach(candidate => {
+        const clip = document.createElement("button");
+        const label =
+            `${formatSeconds(candidate.start)} → ${formatSeconds(candidate.end)}`;
+
+        clip.type = "button";
+        clip.className = "clip";
+        clip.style.left = `${candidate.start / duration * 100}%`;
+        clip.style.width = `${(candidate.end - candidate.start) / duration * 100}%`;
+        clip.title = label;
+        clip.setAttribute("aria-label", `Extrait ${label}`);
+        clip.setAttribute("aria-pressed", String(candidate.selected));
+
+        clip.addEventListener("click", () => {
+            if (isProcessing) return;
+
+            const selected = clip.getAttribute("aria-pressed") !== "true";
+            clip.setAttribute("aria-pressed", String(selected));
+            updateEditorSummary();
+        });
+
+        editorClips.push({ element: clip, start: candidate.start, end: candidate.end });
+        timeline.append(clip);
+    });
+
+    timelineEnd.textContent = formatSeconds(duration);
+    editor.hidden = false;
+    updateEditorSummary();
+}
+
+function selectedSegments() {
+    return editorClips
+        .filter(clip => clip.element.getAttribute("aria-pressed") === "true")
+        .map(clip => [clip.start, clip.end]);
+}
+
+function updateEditorSummary() {
+    if (!selectionSummary) return;
+
+    const segments = selectedSegments();
+    const total = segments.reduce((sum, [start, end]) => sum + end - start, 0);
+
+    selectionSummary.textContent =
+        `${segments.length} extrait${segments.length > 1 ? "s" : ""} · ` +
+        `${formatSeconds(total)} au total`;
+
+    reexportButton.disabled = isProcessing || segments.length === 0;
+}
+
+reexportButton.addEventListener("click", async () => {
+    if (!currentJob || isProcessing) return;
+
+    const segments = selectedSegments();
+
+    if (segments.length === 0) return;
+
+    cancelUrl = null;
+    cancelRequested = false;
+    setControlsLocked(true);
+
+    notice.textContent = "Nouveau montage avec ta sélection...";
+    setProgress("Montage", 0);
+
+    try {
+        const response = await fetch(`/api/reexport/${currentJob.id}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                segments,
+                output_format: selectedOutputFormat()
+            })
+        });
+
+        const data = await readJsonResponse(response);
+        cancelUrl = data.cancel_url || null;
+
+        const statusData = await pollJob(data.status_url, "Montage");
+
+        showResult(statusData, currentJob.id, false);
+        notice.textContent = "Nouveau montage prêt !";
+        saveToHistory(currentJob.id, statusData);
+
+    } catch (error) {
+        if (!(error instanceof CancelledError)) {
+            console.error("Erreur pendant le nouveau montage :", error);
+        }
+
+        notice.textContent = error.message || "Le nouveau montage a échoué.";
+
+    } finally {
+        hideProgress();
+        setControlsLocked(false);
+        buttonLabel.textContent = "GÉNÉRER MON BEST OF";
+    }
+});
+
+
+// --------------------------------------------------
+// HISTORIQUE (gardé dans le navigateur)
+// --------------------------------------------------
+
+const HISTORY_KEY = "frame-history";
+const HISTORY_SIZE = 8;
+
+const historySection = document.getElementById("history");
+const historyList = document.getElementById("history-list");
+
+function readHistory() {
+    try {
+        return JSON.parse(localStorage.getItem(HISTORY_KEY)) || [];
+    } catch {
+        return [];
+    }
+}
+
+function saveToHistory(jobId, statusData) {
+    const entry = {
+        id: jobId,
+        name: selectedFile ? selectedFile.name : "Best Of",
+        date: Date.now(),
+        preview: statusData.preview_url,
+        download: statusData.download_url
+    };
+
+    const history = [entry, ...readHistory().filter(item => item.id !== jobId)]
+        .slice(0, HISTORY_SIZE);
+
+    try {
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(history));
+    } catch {
+        // Stockage indisponible (navigation privée...) : pas d'historique
+    }
+
+    renderHistory();
+}
+
+async function renderHistory() {
+    const history = readHistory();
+
+    historyList.replaceChildren();
+    historySection.hidden = history.length === 0;
+
+    for (const item of history) {
+        const row = document.createElement("li");
+        const name = document.createElement("span");
+        const date = document.createElement("span");
+        const watch = document.createElement("a");
+        const download = document.createElement("a");
+
+        row.className = "history-item";
+        name.className = "history-name";
+        date.className = "history-date";
+
+        name.textContent = item.name;
+        date.textContent = new Date(item.date).toLocaleString("fr-FR", {
+            day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"
+        });
+
+        watch.href = item.preview;
+        watch.target = "_blank";
+        watch.rel = "noopener";
+        watch.textContent = "Revoir";
+
+        download.href = item.download;
+        download.textContent = "Télécharger";
+
+        row.append(name, date, watch, download);
+        historyList.append(row);
+
+        // Vérifier que la vidéo est encore sur le serveur
+        fetch(`/api/status/${item.id}`, { cache: "no-store" })
+            .then(response => response.ok ? response.json() : null)
+            .then(data => {
+                if (!data || data.status !== "completed") {
+                    row.classList.add("expired");
+                    watch.remove();
+                    download.replaceWith(Object.assign(
+                        document.createElement("span"),
+                        { className: "history-date", textContent: "Expiré" }
+                    ));
+                }
+            })
+            .catch(() => {});
+    }
+}
+
+renderHistory();
+
+
+// --------------------------------------------------
+// GÉNÉRATION DU BEST OF EN ARRIÈRE-PLAN
+// --------------------------------------------------
+
+function selectedOutputFormat() {
+    const checked = document.querySelector("input[name='output_format']:checked");
+    return checked ? checked.value : "original";
+}
 
 generateButton.addEventListener("click", async () => {
 
@@ -667,20 +1019,21 @@ generateButton.addEventListener("click", async () => {
 
     result.hidden = true;
     analysis.hidden = true;
+    editor.hidden = true;
 
     const formData = new FormData();
     formData.append("video", selectedFile);
 
     document.querySelectorAll(".settings input").forEach(control => {
+        // Pour les boutons radio, seul le choix coché est envoyé
+        if (control.type === "radio" && !control.checked) return;
+
         formData.append(control.name, control.value);
     });
 
     try {
 
-        // ==================================================
         // ÉTAPE 1 : ENVOYER LA VIDÉO
-        // ==================================================
-
         setProgress("Envoi de la vidéo", 0);
 
         const data = await uploadWithProgress(
@@ -704,112 +1057,13 @@ generateButton.addEventListener("click", async () => {
 
         buttonLabel.textContent = "ANALYSE EN COURS...";
         notice.textContent = "Vidéo reçue. Analyse du mouvement et du son...";
-
         setProgress("Traitement", 0);
 
-
-        // ==================================================
         // ÉTAPE 2 : SUIVRE L'AVANCEMENT
-        // ==================================================
+        const statusData = await pollJob(data.status_url, "Traitement");
 
-        let completed = false;
-        let pollFailures = 0;
-        const MAX_POLL_FAILURES = 10;
-
-        while (!completed) {
-
-            await wait(2500);
-
-            let statusData;
-
-            try {
-                const statusResponse = await fetch(data.status_url, {
-                    method: "GET",
-                    cache: "no-store"
-                });
-
-                // Erreur passagère du proxy de l'hébergeur (502/503/504) :
-                // on réessaie au lieu d'abandonner la génération.
-                if ([502, 503, 504].includes(statusResponse.status)) {
-                    throw new Error(`HTTP ${statusResponse.status}`);
-                }
-
-                statusData = await readJsonResponse(statusResponse);
-                pollFailures = 0;
-
-            } catch (pollError) {
-                if (pollError instanceof TypeError || /^HTTP 50[234]$/.test(pollError.message)) {
-                    pollFailures += 1;
-
-                    if (pollFailures <= MAX_POLL_FAILURES) {
-                        notice.textContent =
-                            "Connexion au serveur perdue, nouvelle tentative...";
-                        continue;
-                    }
-                }
-
-                throw pollError;
-            }
-
-            if (statusData.status === "queued") {
-
-                buttonLabel.textContent = "EN ATTENTE...";
-                setProgress("En attente", 0);
-
-                notice.textContent =
-                    statusData.message ||
-                    "Ta vidéo attend le début de l'analyse.";
-
-            } else if (statusData.status === "processing") {
-
-                buttonLabel.textContent = "ANALYSE EN COURS...";
-                setProgress("Traitement", statusData.progress);
-
-                if (!cancelRequested) {
-                    notice.textContent =
-                        statusData.message ||
-                        "Analyse du mouvement et du son, puis montage automatique.";
-                }
-
-            } else if (statusData.status === "completed") {
-
-                if (!statusData.preview_url || !statusData.download_url) {
-                    throw new Error(
-                        "Le Best Of est terminé, mais les liens du résultat sont manquants."
-                    );
-                }
-
-                setProgress("Traitement", 100);
-
-                resultVideo.src = statusData.preview_url;
-                downloadLink.href = statusData.download_url;
-
-                showAnalysis(statusData.artifacts);
-                result.hidden = false;
-
-                notice.textContent =
-                    "Ton Best Of est prêt. Tu peux le regarder ou le télécharger.";
-
-                result.scrollIntoView({ behavior: "smooth", block: "start" });
-
-                completed = true;
-
-            } else if (statusData.status === "cancelled") {
-
-                throw new CancelledError("Génération annulée.");
-
-            } else if (statusData.status === "failed") {
-
-                throw new Error(
-                    statusData.message ||
-                    "La génération a échoué. Consulte les logs du serveur."
-                );
-
-            } else {
-
-                throw new Error(statusData.message || "État de génération inconnu.");
-            }
-        }
+        showResult(statusData, data.job_id);
+        saveToHistory(data.job_id, statusData);
 
     } catch (error) {
 

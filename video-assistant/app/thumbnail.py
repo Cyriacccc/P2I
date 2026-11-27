@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 # Génère une miniature (thumbnail) représentative d'un moment fort de la vidéo
-def generate_thumbnail(video_path, moment, motion_array, output_dir=None):
+def generate_thumbnail(video_path, moment, motion_array, output_dir=None, fps=None):
     start, end, score = moment
 
     # Sélection de la frame la plus "intense" (score maximal) dans le segment.
@@ -17,8 +17,14 @@ def generate_thumbnail(video_path, moment, motion_array, output_dir=None):
     best_frame = start + int(np.argmax(motion_array[start:end])) + 1
 
     # Ouverture de la vidéo et positionnement sur la frame sélectionnée
-    cap = cv2.VideoCapture(video_path)
-    cap.set(cv2.CAP_PROP_POS_FRAMES, int(best_frame))
+    # Positionnement par le temps : l'analyse peut se faire à une cadence
+    # différente de celle de la vidéo (voir ANALYSIS_FPS).
+    cap = cv2.VideoCapture(str(video_path))
+
+    if fps:
+        cap.set(cv2.CAP_PROP_POS_MSEC, best_frame / fps * 1000)
+    else:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(best_frame))
 
     ret, frame = cap.read()
 

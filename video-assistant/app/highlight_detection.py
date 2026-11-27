@@ -44,7 +44,101 @@ def detect_highlights(
 
     return moments, smoothed_motion, dynamic_threshold
 
-# Sélection des meilleurs moments pour le best-of
+# --------------------------------------------------
+# PRÉPARATION DES EXTRAITS
+# --------------------------------------------------
+
+def snap_to_cut(position, scene_cuts, tolerance_frames):
+    """
+    Déplace une borne d'extrait sur la coupure de scène la plus proche
+    si elle est à moins de tolerance_frames : le raccord tombe alors
+    sur un changement de plan plutôt qu'au milieu d'une action.
+    """
+    if not scene_cuts or tolerance_frames <= 0:
+        return position
+
+    nearest = min(scene_cuts, key=lambda cut: abs(cut - position))
+
+    if abs(nearest - position) <= tolerance_frames:
+        return int(nearest)
+
+    return position
+
+
+def prepare_clip(
+    start,
+    end,
+    fps,
+    frame_count,
+    padding_seconds=0.0,
+    min_clip_seconds=0.0,
+    scene_cuts=None,
+    snap_tolerance_seconds=0.0,
+):
+    """
+    Transforme un moment fort brut en extrait regardable :
+    - marge avant et après le pic (on voit l'action arriver et finir) ;
+    - durée minimale (évite les extraits saccadés de quelques images) ;
+    - bornes calées sur les coupures de scène proches.
+    """
+    padding = int(round(padding_seconds * fps))
+    start = start - padding
+    end = end + padding
+
+    # Allonger autour du centre si l'extrait est trop court
+    min_frames = int(round(min_clip_seconds * fps))
+
+    if end - start < min_frames:
+        missing = min_frames - (end - start)
+        start -= missing // 2
+        end += missing - missing // 2
+
+    # Rester dans la vidéo (en décalant plutôt qu'en raccourcissant)
+    if start < 0:
+        end = min(frame_count, end - start)
+        start = 0
+
+    if end > frame_count:
+        start = max(0, start - (end - frame_count))
+        end = frame_count
+
+    tolerance = int(round(snap_tolerance_seconds * fps))
+    snapped_start = snap_to_cut(start, scene_cuts, tolerance)
+    snapped_end = snap_to_cut(end, scene_cuts, tolerance)
+
+    # Ne garder le calage que s'il laisse un extrait assez long
+    if snapped_end - snapped_start >= max(1, min_frames // 2):
+        start, end = snapped_start, snapped_end
+
+    return int(start), int(end)
+
+
+def subtract_intervals(start, end, taken):
+    """Renvoie les morceaux de [start, end) non couverts par `taken`."""
+    pieces = [(start, end)]
+
+    for taken_start, taken_end in taken:
+        next_pieces = []
+
+        for piece_start, piece_end in pieces:
+            if taken_end <= piece_start or taken_start >= piece_end:
+                next_pieces.append((piece_start, piece_end))
+                continue
+
+            if piece_start < taken_start:
+                next_pieces.append((piece_start, taken_start))
+
+            if taken_end < piece_end:
+                next_pieces.append((taken_end, piece_end))
+
+        pieces = next_pieces
+
+    return pieces
+
+
+# --------------------------------------------------
+# SÉLECTION DU BEST OF
+# --------------------------------------------------
 
 def select_bestof_segments(
     moments,
@@ -55,7 +149,21 @@ def select_bestof_segments(
     merge_gap_seconds=1.0,
     min_bestof_duration=30.0,
     max_bestof_duration=60.0,
+    score_signal=None,
+    scene_cuts=None,
+    padding_seconds=0.0,
+    min_clip_seconds=0.0,
+    snap_tolerance_seconds=0.0,
 ):
+    """
+    Choisit les extraits du Best Of entre min et max secondes :
+    1. les moments forts, du meilleur score au moins bon (préparés par
+       prepare_clip : marge, durée minimale, calage sur les coupures) ;
+    2. si la durée minimale n'est pas atteinte, les scènes les plus
+       intéressantes (meilleur score moyen d'abord, et non plus dans
+       l'ordre chronologique) ;
+    3. fusion des extraits proches, remise dans l'ordre chronologique.
+    """
     video_duration = frame_count / fps
 
     # Adapter les durées demandées à la durée réelle de la vidéo
@@ -74,36 +182,34 @@ def select_bestof_segments(
     min_frames = int(min_duration * fps)
     max_frames = int(max_duration * fps)
 
+    # Morceaux plus courts ignorés (ex. reste d'un chevauchement)
+    min_piece_frames = max(1, int(0.3 * fps))
+
     selected_moments = []
     current_frames = 0
 
-    # Ajoute un segment sans dépasser la durée maximale
     def add_segment(start, end):
+        """Ajoute la partie encore libre d'un extrait, sans dépasser le maximum."""
         nonlocal current_frames
 
         start = max(0, int(start))
         end = min(frame_count, int(end))
 
-        if end <= start:
-            return
+        for piece_start, piece_end in subtract_intervals(start, end, selected_moments):
+            remaining_frames = max_frames - current_frames
 
-        remaining_frames = max_frames - current_frames
-
-        if remaining_frames <= 0:
-            return
-
-        # Évite de sélectionner plusieurs fois les mêmes images
-        for old_start, old_end in selected_moments:
-            if not (end <= old_start or start >= old_end):
+            if remaining_frames <= 0:
                 return
 
-        segment_length = min(end - start, remaining_frames)
+            piece_length = piece_end - piece_start
+            length = min(piece_length, remaining_frames)
 
-        if segment_length > 0:
-            selected_moments.append((start, start + segment_length))
-            current_frames += segment_length
+            # Un morceau intact est toujours gardé ; un reste trop court non
+            if length > 0 and (length >= min_piece_frames or length == piece_length == end - start):
+                selected_moments.append((piece_start, piece_start + length))
+                current_frames += length
 
-    # 1. Sélectionner les moments forts, du meilleur score au moins bon
+    # 1. Moments forts, du meilleur score au moins bon
     for start, end, score in moments:
         if current_frames >= max_frames:
             break
@@ -114,13 +220,34 @@ def select_bestof_segments(
         ):
             break
 
-        add_segment(start, end)
+        clip_start, clip_end = prepare_clip(
+            start, end, fps, frame_count,
+            padding_seconds=padding_seconds,
+            min_clip_seconds=min_clip_seconds,
+            scene_cuts=scene_cuts,
+            snap_tolerance_seconds=snap_tolerance_seconds,
+        )
+        add_segment(clip_start, clip_end)
 
-    # 2. Si nécessaire, compléter avec des segments de scènes
+    # 2. Compléter avec les scènes les plus intéressantes
     if current_frames < min_frames:
-        for start, end in scene_segments:
+        candidates = list(scene_segments)
+
+        if score_signal is not None and len(score_signal) > 0:
+            def scene_score(segment):
+                piece = score_signal[segment[0]:segment[1]]
+                return float(np.mean(piece)) if len(piece) else 0.0
+
+            candidates.sort(key=scene_score, reverse=True)
+
+        min_scene_frames = int(min_clip_seconds * fps)
+
+        for start, end in candidates:
             if current_frames >= min_frames or current_frames >= max_frames:
                 break
+
+            if end - start < min_scene_frames:
+                continue
 
             add_segment(start, end)
 
@@ -128,10 +255,7 @@ def select_bestof_segments(
     selected_moments.sort(key=lambda segment: segment[0])
 
     merge_gap_frames = int(merge_gap_seconds * fps)
-    merged_segments = merge_close_segments(
-        selected_moments,
-        merge_gap_frames,
-    )
+    merged_segments = merge_close_segments(selected_moments, merge_gap_frames)
 
     # 4. Contrôler à nouveau la durée après la fusion
     final_segments = []

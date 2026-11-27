@@ -12,10 +12,27 @@ Video Assistant est un projet Python qui analyse une vidéo afin d'identifier de
 - Jauge de progression avec estimation du temps restant, annulation possible.
 - Prévisualisation et téléchargement du résultat.
 - Graphiques d'analyse (passages retenus surlignés) et miniature affichés sous le résultat.
+- Choix manuel des extraits sur une frise, puis nouveau montage sans relancer l'analyse.
+- Formats de sortie : original, vertical 9:16 (TikTok, Reels) ou carré 1:1.
+- Historique des derniers Best Of (gardé dans le navigateur).
+
+## Fonctionnement de l'algorithme
+
+1. **Signaux** (`compute_signals`) : un score de mouvement (différence entre
+   images + variation d'histogramme) et un score d'énergie audio, à 12 images
+   par seconde.
+2. **Plan** (`plan_bestof`) : fusion pondérée des deux signaux, détection des
+   coupures de scène et des moments forts (seuils moyenne + k × écart-type).
+3. **Sélection** (`select_bestof_segments`) : les moments forts du meilleur au
+   moins bon, avec une marge de 0,5 s, une durée minimale de 1,5 s par extrait
+   et des bornes calées sur les coupures de scène proches ; complétés si besoin
+   par les scènes au meilleur score moyen.
+4. **Montage** (`export_best_of`) : ffmpeg recolle les extraits, avec un fondu
+   sonore de 80 ms à chaque raccord.
 
 ## Technologies
 
-Python, Flask, OpenCV, NumPy, Pandas, Matplotlib et ffmpeg (via imageio-ffmpeg).
+Python, Flask, OpenCV, NumPy, Matplotlib et ffmpeg (via imageio-ffmpeg).
 
 ## Installation locale
 
@@ -76,8 +93,38 @@ Les vidéos de test et les résultats générés ne sont pas nécessaires au lan
 Depuis le dossier `video-assistant` :
 
 ```bash
+python -m pip install -r requirements-dev.txt
 python -m pytest -v
 ```
+
+Les tests tournent aussi automatiquement sur GitHub à chaque push
+(`.github/workflows/tests.yml`), sous Linux comme sur Render. Ils comprennent
+un test de bout en bout qui génère une vidéo et produit un vrai Best Of avec
+ffmpeg.
+
+## Évaluer l'algorithme
+
+`app/evaluate.py` compare le Best Of aux moments forts annotés à la main et
+calcule, pour chaque préréglage, la **précision** (part du Best Of qui est
+vraiment un moment fort), le **rappel** (part des moments forts retrouvés) et
+le **F1**.
+
+1. Pour chaque vidéo de test, créer un CSV d'annotations (en secondes) :
+
+   ```csv
+   start,end
+   12.5,18
+   43,47.2
+   ```
+
+2. Lancer l'évaluation (plusieurs paires vidéo / annotations possibles) :
+
+   ```bash
+   python -m app.evaluate data/samples/video1.mp4 data/samples/video1.csv --min 30 --max 60
+   ```
+
+Le tableau s'affiche dans le terminal et est enregistré dans
+`outputs/evaluation.csv`.
 
 ## Déploiement sur Render
 
@@ -97,6 +144,7 @@ Variables d'environnement facultatives :
 
 - `EXPORT_PRESET` (défaut `veryfast`) et `EXPORT_THREADS` (défaut `1`) : encodage du Best Of.
 - `DECODE_THREADS` (défaut `1`) : fils de décodage pour l'analyse.
+- `ANALYSIS_FPS` (défaut `12`) : images par seconde analysées (le montage garde toutes les images).
 - `EXPORT_MAX_SIZE` (défaut `1280`) : plus grand côté du Best Of exporté (`1920` pour du 1080p).
 - `JOB_RETENTION_HOURS` (défaut `6`) : durée de conservation des vidéos générées.
 - `MAX_VIDEO_DURATION_SECONDS` (défaut `600`) : durée maximale d'une vidéo envoyée (`0` = sans limite).
@@ -106,6 +154,13 @@ Variables d'environnement facultatives :
 Sur l'offre gratuite (512 Mo de RAM, CPU partagé), le traitement est lent :
 privilégier des vidéos courtes. Si le serveur est arrêté par manque de
 mémoire, l'interface l'indique après le redémarrage.
+
+Pour ne déployer que si les tests GitHub réussissent : dans Render,
+**Settings → Auto-Deploy → After CI Checks Pass**.
+
+Le disque de Render est effacé à chaque redémarrage : l'historique affiché
+dans la page ne garde que des liens, valables tant que le serveur conserve
+les vidéos (`JOB_RETENTION_HOURS`).
 
 ## Limites
 

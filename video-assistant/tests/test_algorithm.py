@@ -167,3 +167,87 @@ def test_select_bestof_rejects_inconsistent_durations():
             make_moments(3), [], FPS, 60 * FPS,
             min_bestof_duration=40, max_bestof_duration=20,
         )
+
+
+# --------------------------------------------------
+# PRÉPARATION DES EXTRAITS
+# --------------------------------------------------
+
+from app.highlight_detection import prepare_clip, snap_to_cut, subtract_intervals
+
+
+def test_prepare_clip_adds_padding():
+    start, end = prepare_clip(300, 330, FPS, 9000, padding_seconds=0.5)
+
+    assert (start, end) == (285, 345)
+
+
+def test_prepare_clip_enforces_minimum_length_around_center():
+    start, end = prepare_clip(300, 306, FPS, 9000, min_clip_seconds=2)
+
+    assert end - start == 60
+    assert start < 303 < end
+
+
+def test_prepare_clip_stays_inside_video():
+    start, end = prepare_clip(2, 10, FPS, 9000, padding_seconds=1)
+
+    assert start == 0
+    assert end - start == 68   # décalé plutôt que raccourci
+
+    start, end = prepare_clip(8990, 8999, FPS, 9000, padding_seconds=1)
+
+    assert end == 9000
+
+
+def test_prepare_clip_snaps_to_nearby_scene_cuts():
+    start, end = prepare_clip(
+        300, 400, FPS, 9000,
+        scene_cuts=[290, 410, 1000],
+        snap_tolerance_seconds=0.5,
+    )
+
+    assert (start, end) == (290, 410)
+
+
+def test_snap_ignores_far_cuts():
+    assert snap_to_cut(300, [500], tolerance_frames=15) == 300
+    assert snap_to_cut(300, [], tolerance_frames=15) == 300
+
+
+def test_subtract_intervals():
+    pieces = subtract_intervals(0, 100, [(20, 30), (50, 60)])
+
+    assert pieces == [(0, 20), (30, 50), (60, 100)]
+
+
+def test_overlapping_padded_moments_are_not_lost():
+    # Deux moments proches : avec la marge, leurs extraits se chevauchent.
+    # Le second doit être ajouté en partie, pas ignoré complètement.
+    moments = [(300, 360, 1.0), (380, 440, 0.9)]
+
+    segments, _, _, _ = select_bestof_segments(
+        moments, [], FPS, 9000,
+        min_bestof_duration=1, max_bestof_duration=60,
+        padding_seconds=1, merge_gap_seconds=0,
+    )
+
+    covered = total_frames(segments)
+
+    assert covered >= (440 + 30) - (300 - 30)   # tout est couvert
+    assert_sorted_without_overlap(segments)
+
+
+def test_filler_scenes_are_ranked_by_score():
+    scores = np.zeros(3000)
+    scores[2000:2090] = 1.0           # la scène la plus intéressante est tardive
+
+    scenes = [(0, 90), (1000, 1090), (2000, 2090)]
+
+    segments, _, _, _ = select_bestof_segments(
+        [], scenes, FPS, 3000,
+        min_bestof_duration=3, max_bestof_duration=3,
+        score_signal=scores,
+    )
+
+    assert segments == [(2000, 2090)]

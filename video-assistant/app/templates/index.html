@@ -207,6 +207,22 @@
   >
 </div>
 
+        <!-- FORMAT DE SORTIE -->
+        <fieldset class="formats">
+          <legend>Format du Best Of</legend>
+          <label class="format-option">
+            <input type="radio" name="output_format" value="original" checked>
+            <span><strong>Original</strong><small>Format de la vidéo</small></span>
+          </label>
+          <label class="format-option">
+            <input type="radio" name="output_format" value="vertical">
+            <span><strong>Vertical 9:16</strong><small>TikTok, Reels, Shorts</small></span>
+          </label>
+          <label class="format-option">
+            <input type="radio" name="output_format" value="square">
+            <span><strong>Carré 1:1</strong><small>Publication Instagram</small></span>
+          </label>
+        </fieldset>
 
         <button type="button" id="reset-settings" class="reset-button">
           Réinitialiser les réglages
@@ -238,7 +254,7 @@
       </div>
 
       <button type="button" class="cancel-button" id="cancel-button" hidden>
-        Annuler la génération
+        Annuler
       </button>
 
       <p class="notice" id="notice" role="status">
@@ -247,7 +263,7 @@
 
       <section class="result" id="result" hidden>
         <div class="section-heading">
-          <span>02 / YOUR CUT</span>
+          <span>03 / YOUR CUT</span>
           <span class="muted">READY TO PLAY</span>
         </div>
         <video id="result-video" controls playsinline></video>
@@ -255,13 +271,50 @@
           Télécharger mon Best Of ↓
         </a>
 
+        <!-- CHOIX MANUEL DES EXTRAITS -->
+        <div class="editor" id="editor" hidden>
+          <div class="section-heading">
+            <span>04 / EDIT</span>
+            <span class="muted">PICK YOUR MOMENTS</span>
+          </div>
+          <p class="editor-help">
+            Chaque bloc est un extrait de ta vidéo. En vert : ceux du Best Of.
+            Clique pour en ajouter ou en retirer, puis refais le montage
+            (sans relancer l'analyse).
+          </p>
+          <div class="timeline" id="timeline" role="group" aria-label="Extraits de la vidéo"></div>
+          <div class="timeline-scale">
+            <span>0 s</span>
+            <span id="timeline-end"></span>
+          </div>
+          <div class="editor-footer">
+            <span id="selection-summary"></span>
+            <button type="button" class="secondary-button" id="reexport-button">
+              Refaire le montage
+            </button>
+          </div>
+        </div>
+
         <div class="analysis" id="analysis" hidden>
           <div class="section-heading">
-            <span>03 / ANALYSIS</span>
+            <span>05 / ANALYSIS</span>
             <span class="muted">HOW THE CUT WAS MADE</span>
           </div>
           <div class="analysis-grid" id="analysis-grid"></div>
         </div>
+      </section>
+
+      <!-- HISTORIQUE (gardé dans le navigateur) -->
+      <section class="history" id="history" hidden>
+        <div class="section-heading">
+          <span>06 / HISTORY</span>
+          <span class="muted">YOUR RECENT CUTS</span>
+        </div>
+        <ul class="history-list" id="history-list"></ul>
+        <p class="history-note">
+          Les vidéos restent disponibles quelques heures sur le serveur.
+          Télécharge celles que tu veux garder.
+        </p>
       </section>
     </section>
   </main>

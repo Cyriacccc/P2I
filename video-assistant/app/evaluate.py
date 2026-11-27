@@ -1,0 +1,204 @@
+"""
+Évaluation de l'algorithme sur des vidéos annotées à la main.
+
+Pour chaque vidéo, on compare les passages choisis par l'algorithme aux
+moments forts annotés par un humain, pour chaque préréglage :
+
+- précision : part du Best Of qui est vraiment un moment fort ;
+- rappel    : part des moments forts annotés qui se retrouvent dans le Best Of ;
+- F1        : moyenne harmonique des deux.
+
+Annotations : un fichier CSV par vidéo, avec une ligne par moment fort,
+en secondes :
+
+    start,end
+    12.5,18
+    43,47.2
+
+Utilisation (depuis le dossier video-assistant) :
+
+    python -m app.evaluate data/samples/match.mp4 data/samples/match.csv
+    python -m app.evaluate video1.mp4 video1.csv video2.mp4 video2.csv
+
+Les signaux de chaque vidéo sont calculés une seule fois ; seuls la
+détection et la sélection sont refaites pour chaque préréglage.
+"""
+
+import argparse
+import csv
+import sys
+from pathlib import Path
+
+from app.analyze_video import compute_signals, plan_bestof
+
+
+# Mêmes valeurs que l'interface web et cli.py
+PRESETS = {
+    "sensible": {"k_audio": 0.4, "k_video_cut": 1.5, "k_video_highlight": 0.5},
+    "equilibre": {"k_audio": 0.7, "k_video_cut": 2.0, "k_video_highlight": 0.7},
+    "strict": {"k_audio": 1.2, "k_video_cut": 2.5, "k_video_highlight": 1.0},
+}
+
+
+def read_annotations(path):
+    """Lit un CSV start,end (secondes) et renvoie une liste triée d'intervalles."""
+    intervals = []
+
+    with open(path, newline="", encoding="utf-8") as file:
+        for row in csv.DictReader(file):
+            start, end = float(row["start"]), float(row["end"])
+
+            if end <= start:
+                raise ValueError(f"Intervalle invalide dans {path} : {row}")
+
+            intervals.append((start, end))
+
+    return sorted(intervals)
+
+
+def total_length(intervals):
+    return sum(end - start for start, end in intervals)
+
+
+def overlap_length(first, second):
+    """Durée commune entre deux listes d'intervalles (chacune sans chevauchement)."""
+    total = 0.0
+
+    for start_a, end_a in first:
+        for start_b, end_b in second:
+            total += max(0.0, min(end_a, end_b) - max(start_a, start_b))
+
+    return total
+
+
+def merge(intervals):
+    """Fusionne les intervalles qui se chevauchent."""
+    merged = []
+
+    for start, end in sorted(intervals):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+
+    return merged
+
+
+def score(selected, annotated):
+    """Précision, rappel et F1 (en durée) d'une sélection."""
+    selected = merge(selected)
+    annotated = merge(annotated)
+
+    common = overlap_length(selected, annotated)
+    selected_length = total_length(selected)
+    annotated_length = total_length(annotated)
+
+    precision = common / selected_length if selected_length else 0.0
+    recall = common / annotated_length if annotated_length else 0.0
+    f1 = (
+        2 * precision * recall / (precision + recall)
+        if precision + recall
+        else 0.0
+    )
+
+    return precision, recall, f1
+
+
+def evaluate_video(video_path, annotations, min_duration, max_duration):
+    """Renvoie une ligne de résultats par préréglage."""
+    signals = compute_signals(str(video_path))
+    fps = signals["fps"]
+    rows = []
+
+    for preset, settings in PRESETS.items():
+        plan = plan_bestof(
+            signals,
+            min_bestof_duration=min_duration,
+            max_bestof_duration=max_duration,
+            verbose=False,
+            **settings,
+        )
+
+        selected = [(start / fps, end / fps) for start, end in plan["selected"]]
+        precision, recall, f1 = score(selected, annotations)
+
+        rows.append({
+            "video": Path(video_path).name,
+            "preset": preset,
+            "bestof_seconds": round(total_length(selected), 1),
+            "precision": round(precision, 3),
+            "recall": round(recall, 3),
+            "f1": round(f1, 3),
+        })
+
+    return rows
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Évalue les préréglages sur des vidéos annotées.",
+    )
+    parser.add_argument(
+        "pairs",
+        nargs="+",
+        help="vidéo puis CSV d'annotations, éventuellement plusieurs fois",
+    )
+    parser.add_argument("--min", type=float, default=30, help="durée minimale (s)")
+    parser.add_argument("--max", type=float, default=60, help="durée maximale (s)")
+    parser.add_argument(
+        "--output",
+        default="outputs/evaluation.csv",
+        help="fichier CSV des résultats",
+    )
+    args = parser.parse_args(argv)
+
+    if len(args.pairs) % 2:
+        parser.error("Donne les fichiers par paires : vidéo puis annotations.")
+
+    rows = []
+
+    for video, annotation in zip(args.pairs[::2], args.pairs[1::2]):
+        print(f"\n▶️ {video}", file=sys.stderr)
+        rows += evaluate_video(video, read_annotations(annotation), args.min, args.max)
+
+    # Moyenne par préréglage sur toutes les vidéos
+    for preset in PRESETS:
+        preset_rows = [row for row in rows if row["preset"] == preset]
+
+        rows.append({
+            "video": "MOYENNE",
+            "preset": preset,
+            "bestof_seconds": round(
+                sum(row["bestof_seconds"] for row in preset_rows) / len(preset_rows), 1
+            ),
+            **{
+                key: round(sum(row[key] for row in preset_rows) / len(preset_rows), 3)
+                for key in ("precision", "recall", "f1")
+            },
+        })
+
+    # Tableau lisible dans le terminal
+    header = f"{'vidéo':<28}{'préréglage':<12}{'durée (s)':>10}{'précision':>11}{'rappel':>9}{'F1':>8}"
+    print("\n" + header)
+    print("-" * len(header))
+
+    for row in rows:
+        print(
+            f"{row['video'][:27]:<28}{row['preset']:<12}"
+            f"{row['bestof_seconds']:>10}{row['precision']:>11.3f}"
+            f"{row['recall']:>9.3f}{row['f1']:>8.3f}"
+        )
+
+    output = Path(args.output)
+    output.parent.mkdir(parents=True, exist_ok=True)
+
+    with open(output, "w", newline="", encoding="utf-8") as file:
+        writer = csv.DictWriter(file, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+    print(f"\n📄 Résultats enregistrés : {output}")
+
+
+if __name__ == "__main__":
+    main()
