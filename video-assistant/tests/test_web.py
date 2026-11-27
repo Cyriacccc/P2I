@@ -79,7 +79,7 @@ def test_generates_and_serves_video(
         tmp_path, monkeypatch
     )
 
-    
+
     def fake_analyze_video(
         video_path,
         output_name="best_of.mp4",
@@ -384,3 +384,45 @@ def test_rejects_unknown_output_format(monkeypatch, tmp_path):
     )
 
     assert response.status_code == 400
+
+
+def test_reexport_keeps_adjusted_clip_bounds(monkeypatch, tmp_path):
+    client, output_dir = setup_test_app(tmp_path, monkeypatch)
+    job_id = make_completed_job(output_dir, web.UPLOAD_DIR)
+
+    def fake_export(source, segments, output_name, **kwargs):
+        (output_dir / output_name).write_bytes(b"new cut")
+
+    monkeypatch.setattr(web, "export_best_of", fake_export)
+
+    candidates = [
+        {"start": 0.5, "end": 3.5, "selected": True, "score": 0.5},
+        {"start": 10.0, "end": 12.0, "selected": False, "score": 0.4},
+    ]
+
+    response = client.post(
+        f"/api/reexport/{job_id}",
+        json={"segments": [[0.5, 3.5]], "candidates": candidates},
+    )
+    data = wait_for_job(client, response.get_json()["status_url"])
+
+    assert data["plan"]["candidates"][0]["start"] == 0.5
+    assert data["plan"]["candidates"][0]["end"] == 3.5
+    assert [c["selected"] for c in data["plan"]["candidates"]] == [True, False]
+
+
+def test_source_video_route(monkeypatch, tmp_path):
+    client, output_dir = setup_test_app(tmp_path, monkeypatch)
+    job_id = make_completed_job(output_dir, web.UPLOAD_DIR)
+
+    assert client.get(f"/api/source/{job_id}").data == b"source"
+    assert client.get("/api/source/unknown1").status_code == 404
+
+
+def test_healthz(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    response = client.get("/healthz")
+
+    assert response.status_code == 200
+    assert response.get_json()["status"] == "ok"

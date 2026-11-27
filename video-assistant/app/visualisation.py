@@ -6,7 +6,6 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 
-
 # Couleurs de l'interface web (voir static/style.css)
 BACKGROUND = "#111111"
 GRID = "#292929"
@@ -113,7 +112,7 @@ def save_audio_plot(base_path, audio_norm, audio_threshold, audio_peaks, fps=Non
 
     with plt.rc_context(STYLE):
         fig, ax = plt.subplots(figsize=(12, 4.5))
-        ax.plot(x, audio_norm, color=BLUE, linewidth=0.9, label="Énergie audio")
+        ax.plot(x, audio_norm, color=BLUE, linewidth=0.9, label="Score audio")
         ax.axhline(audio_threshold, color=ORANGE, linestyle="--", label="Seuil audio")
 
         # Zone au-dessus du seuil (plus lisible que des milliers de lignes)
@@ -124,9 +123,9 @@ def save_audio_plot(base_path, audio_norm, audio_threshold, audio_peaks, fps=Non
             label="Pics audio",
         )
 
-        ax.set_title("Analyse audio")
+        ax.set_title("Analyse audio : volume + attaques sonores")
         ax.set_xlabel(x_label)
-        ax.set_ylabel("Énergie (normalisée)")
+        ax.set_ylabel("Score audio (normalisé)")
         _legend(ax)
         _save(fig, audio_plot_path, "🔊 Graphe audio sauvegardé")
 
@@ -160,11 +159,20 @@ def save_combined_plot(
             )
 
         ax.plot(x, smoothed_motion, color=BLUE, linewidth=1.1, label="Score fusionné lissé")
-        ax.axhline(
-            fusion_highlight_threshold,
-            color=ORANGE, linestyle="--",
-            label="Seuil des moments forts",
-        )
+
+        # Seuil global (une valeur) ou local (une valeur par image)
+        if np.ndim(fusion_highlight_threshold) == 0:
+            ax.axhline(
+                fusion_highlight_threshold,
+                color=ORANGE, linestyle="--",
+                label="Seuil des moments forts",
+            )
+        else:
+            ax.plot(
+                x, fusion_highlight_threshold[: len(x)],
+                color=ORANGE, linestyle="--", linewidth=1.1,
+                label="Seuil local des moments forts",
+            )
 
         ax.set_title("Score fusionné audio + vidéo et passages retenus")
         ax.set_xlabel(x_label)

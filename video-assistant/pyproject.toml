@@ -1,0 +1,22 @@
+# Configuration des outils de développement (pas de packaging).
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+extend-exclude = ["docs", "outputs", "data"]
+
+[tool.ruff.lint]
+# E/W : style PEP 8, F : erreurs (variables inutilisées...),
+# B : pièges courants, I : ordre des imports, UP : syntaxe moderne
+select = ["E", "W", "F", "B", "I", "UP"]
+ignore = [
+    "E501",   # longueur de ligne : gérée au cas par cas
+    "E402",   # import après os.environ (voulu pour configurer OpenCV)
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["app/cli.py"]

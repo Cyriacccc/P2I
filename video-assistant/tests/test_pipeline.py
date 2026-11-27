@@ -78,3 +78,21 @@ def test_full_pipeline(sample_video, tmp_path, monkeypatch, output_format, expec
     # La progression avance jusqu'au montage
     percents = [p for p in progress if p is not None]
     assert percents and max(percents) >= 75
+
+
+def test_audio_onsets_peak_when_sound_starts(sample_video):
+    from app.analyze_audio import compute_audio_scores
+
+    fps = 12
+    energy, onsets = compute_audio_scores(str(sample_video), fps, with_onsets=True)
+
+    assert len(energy) == len(onsets) > 0
+
+    # Le son devient fort à t = 5, 10 et 15 s : les plus fortes attaques
+    # doivent se trouver à ces instants (à une demi-seconde près).
+    top = sorted(range(len(onsets)), key=lambda i: onsets[i], reverse=True)[:6]
+    near_peaks = {
+        round(index / fps) + offset for index in top for offset in (-1, 0, 1)
+    }
+
+    assert {5, 10, 15} <= near_peaks

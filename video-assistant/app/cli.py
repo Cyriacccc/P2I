@@ -1,4 +1,5 @@
 from pathlib import Path
+
 from app.analyze_video import analyze_video
 
 
@@ -7,9 +8,9 @@ def main():
     # Chemin de la vidéo à analyser
     video_path = Path("data/samples/test.mp4")
 
-    
+
     # CONFIGURATION UTILISATEUR - AUDIO
-    
+
     # Choix du niveau de sensibilité audio (impacte le seuil de détection)
     audio_sensitivity = input(
         "Choisissez la sensibilité audio (sensible / equilibree / stricte) : "
@@ -23,9 +24,9 @@ def main():
         # Valeur par défaut : équilibrée
         k_audio = 0.7
 
-    
+
     # CONFIGURATION UTILISATEUR - VIDÉO
-    
+
     # Choix du niveau de sensibilité vidéo (coupures + moments forts)
     video_sensitivity = input(
         "Choisissez la sensibilité vidéo (sensible / equilibree / stricte) : "

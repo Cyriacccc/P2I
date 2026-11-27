@@ -780,57 +780,268 @@ const timeline = document.getElementById("timeline");
 const timelineEnd = document.getElementById("timeline-end");
 const selectionSummary = document.getElementById("selection-summary");
 
+const clipPanel = document.getElementById("clip-panel");
+const sourceVideo = document.getElementById("source-video");
+const clipRange = document.getElementById("clip-range");
+const clipPlay = document.getElementById("clip-play");
+const clipInclude = document.getElementById("clip-include");
+const boundButtons = document.querySelectorAll(".clip-bounds button");
+
+// Durée minimale d'un extrait réglé à la main
+const MIN_CLIP_SECONDS = 0.5;
+// Distance (en pixels) à laquelle on attrape le bord d'un extrait
+const EDGE_GRAB_PIXELS = 10;
+
 let editorClips = [];
+let editorDuration = 1;
+let activeIndex = -1;
 
 function formatSeconds(seconds) {
     return `${seconds.toFixed(1).replace(".", ",")} s`;
 }
 
+function clipLabel(clip) {
+    return `${formatSeconds(clip.start)} → ${formatSeconds(clip.end)}`;
+}
+
+// Met à jour la position, la taille et les libellés d'un bloc
+function renderClip(clip) {
+    const element = clip.element;
+
+    element.style.left = `${clip.start / editorDuration * 100}%`;
+    element.style.width = `${(clip.end - clip.start) / editorDuration * 100}%`;
+    element.title = clipLabel(clip);
+    element.setAttribute("aria-label", `Extrait ${clipLabel(clip)}`);
+    element.setAttribute("aria-pressed", String(clip.selected));
+}
+
 function showEditor(plan) {
     timeline.replaceChildren();
     editorClips = [];
+    activeIndex = -1;
+    clipPanel.hidden = true;
 
     if (!plan || !Array.isArray(plan.candidates) || plan.candidates.length === 0) {
         editor.hidden = true;
         return;
     }
 
-    const duration = plan.video_duration || 1;
+    editorDuration = plan.video_duration || 1;
 
-    plan.candidates.forEach(candidate => {
-        const clip = document.createElement("button");
-        const label =
-            `${formatSeconds(candidate.start)} → ${formatSeconds(candidate.end)}`;
+    [...plan.candidates]
+        .sort((a, b) => a.start - b.start)
+        .forEach((candidate, index) => {
+            const element = document.createElement("button");
+            element.type = "button";
+            element.className = "clip";
 
-        clip.type = "button";
-        clip.className = "clip";
-        clip.style.left = `${candidate.start / duration * 100}%`;
-        clip.style.width = `${(candidate.end - candidate.start) / duration * 100}%`;
-        clip.title = label;
-        clip.setAttribute("aria-label", `Extrait ${label}`);
-        clip.setAttribute("aria-pressed", String(candidate.selected));
+            const clip = {
+                element,
+                start: candidate.start,
+                end: candidate.end,
+                selected: Boolean(candidate.selected),
+                score: candidate.score || 0
+            };
 
-        clip.addEventListener("click", () => {
-            if (isProcessing) return;
+            element.addEventListener("click", () => {
+                if (!isProcessing) setActiveClip(index);
+            });
 
-            const selected = clip.getAttribute("aria-pressed") !== "true";
-            clip.setAttribute("aria-pressed", String(selected));
-            updateEditorSummary();
+            renderClip(clip);
+            editorClips.push(clip);
+            timeline.append(element);
         });
 
-        editorClips.push({ element: clip, start: candidate.start, end: candidate.end });
-        timeline.append(clip);
-    });
-
-    timelineEnd.textContent = formatSeconds(duration);
+    timelineEnd.textContent = formatSeconds(editorDuration);
     editor.hidden = false;
     updateEditorSummary();
 }
 
+
+// --------------------------------------------------
+// Extrait actif : aperçu, inclusion, bornes
+// --------------------------------------------------
+
+function setActiveClip(index) {
+    editorClips.forEach((clip, i) => {
+        clip.element.classList.toggle("active", i === index);
+    });
+
+    activeIndex = index;
+
+    // Charger la vidéo source au premier usage seulement
+    const sourceUrl = `/api/source/${currentJob.id}`;
+
+    if (!sourceVideo.src.endsWith(sourceUrl)) {
+        sourceVideo.src = sourceUrl;
+    }
+
+    clipPanel.hidden = false;
+    updateClipPanel();
+
+    sourceVideo.pause();
+    seekSource(editorClips[index].start);
+}
+
+function seekSource(time) {
+    if (sourceVideo.readyState >= 1) {
+        sourceVideo.currentTime = time;
+    } else {
+        sourceVideo.addEventListener(
+            "loadedmetadata",
+            () => { sourceVideo.currentTime = time; },
+            { once: true }
+        );
+    }
+}
+
+function updateClipPanel() {
+    const clip = editorClips[activeIndex];
+
+    if (!clip) return;
+
+    clipRange.textContent =
+        `${clipLabel(clip)} · ${formatSeconds(clip.end - clip.start)}`;
+    clipInclude.checked = clip.selected;
+
+    boundButtons.forEach(button => {
+        button.disabled = isProcessing;
+    });
+}
+
+// Limites d'une borne : sans chevaucher les voisins, durée minimale respectée
+function boundLimits(index, bound) {
+    const clip = editorClips[index];
+    const previous = editorClips[index - 1];
+    const next = editorClips[index + 1];
+
+    if (bound === "start") {
+        return [previous ? previous.end : 0, clip.end - MIN_CLIP_SECONDS];
+    }
+
+    return [clip.start + MIN_CLIP_SECONDS, next ? next.start : editorDuration];
+}
+
+function setBound(index, bound, value) {
+    const [low, high] = boundLimits(index, bound);
+    const clip = editorClips[index];
+
+    clip[bound] = Math.round(Math.min(Math.max(value, low), high) * 100) / 100;
+
+    renderClip(clip);
+    updateClipPanel();
+    updateEditorSummary();
+}
+
+clipInclude.addEventListener("change", () => {
+    const clip = editorClips[activeIndex];
+
+    if (!clip || isProcessing) return;
+
+    clip.selected = clipInclude.checked;
+    renderClip(clip);
+    updateEditorSummary();
+});
+
+boundButtons.forEach(button => {
+    button.addEventListener("click", () => {
+        if (activeIndex < 0 || isProcessing) return;
+
+        const bound = button.dataset.bound;
+        const clip = editorClips[activeIndex];
+
+        setBound(activeIndex, bound, clip[bound] + Number(button.dataset.delta));
+        seekSource(clip[bound]);
+    });
+});
+
+// Revoir l'extrait dans la vidéo source, en s'arrêtant à sa fin
+clipPlay.addEventListener("click", () => {
+    const clip = editorClips[activeIndex];
+
+    if (!clip) return;
+
+    seekSource(clip.start);
+    sourceVideo.play().catch(() => {});
+});
+
+sourceVideo.addEventListener("timeupdate", () => {
+    const clip = editorClips[activeIndex];
+
+    if (clip && !sourceVideo.paused && sourceVideo.currentTime >= clip.end) {
+        sourceVideo.pause();
+    }
+});
+
+
+// --------------------------------------------------
+// Tirer les bords de l'extrait actif à la souris
+// --------------------------------------------------
+
+let dragBound = null;
+
+function timeAt(clientX) {
+    const rect = timeline.getBoundingClientRect();
+    return (clientX - rect.left) / rect.width * editorDuration;
+}
+
+timeline.addEventListener("pointerdown", event => {
+    const clip = editorClips[activeIndex];
+
+    if (!clip || isProcessing) return;
+
+    const rect = clip.element.getBoundingClientRect();
+
+    if (Math.abs(event.clientX - rect.left) <= EDGE_GRAB_PIXELS) {
+        dragBound = "start";
+    } else if (Math.abs(event.clientX - rect.right) <= EDGE_GRAB_PIXELS) {
+        dragBound = "end";
+    } else {
+        return;
+    }
+
+    event.preventDefault();
+    timeline.setPointerCapture(event.pointerId);
+    timeline.classList.add("dragging");
+});
+
+timeline.addEventListener("pointermove", event => {
+    if (dragBound) setBound(activeIndex, dragBound, timeAt(event.clientX));
+});
+
+function endDrag(event) {
+    if (!dragBound) return;
+
+    seekSource(editorClips[activeIndex][dragBound]);
+    dragBound = null;
+    timeline.classList.remove("dragging");
+
+    if (timeline.hasPointerCapture(event.pointerId)) {
+        timeline.releasePointerCapture(event.pointerId);
+    }
+}
+
+timeline.addEventListener("pointerup", endDrag);
+timeline.addEventListener("pointercancel", endDrag);
+
+
+// --------------------------------------------------
+// Sélection envoyée au serveur
+// --------------------------------------------------
+
 function selectedSegments() {
     return editorClips
-        .filter(clip => clip.element.getAttribute("aria-pressed") === "true")
+        .filter(clip => clip.selected)
         .map(clip => [clip.start, clip.end]);
+}
+
+function editorCandidates() {
+    return editorClips.map(clip => ({
+        start: clip.start,
+        end: clip.end,
+        selected: clip.selected,
+        score: clip.score
+    }));
 }
 
 function updateEditorSummary() {
@@ -866,6 +1077,7 @@ reexportButton.addEventListener("click", async () => {
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
                 segments,
+                candidates: editorCandidates(),
                 output_format: selectedOutputFormat()
             })
         });

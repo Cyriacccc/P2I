@@ -1,6 +1,7 @@
 import numpy as np
 
-# Normalise un signal entre 0 et 1 
+
+# Normalise un signal entre 0 et 1
 def normalize_signal(signal):
     # Gestion du cas d'un signal vide
     if len(signal) == 0:
@@ -25,7 +26,7 @@ def merge_close_segments(segments, max_gap_frames):
     # Cas sans segments
     if not segments:
         return []
-    
+
     # Tri des segments par ordre chronologique
     segments = sorted(segments, key=lambda x: x[0])
     merged = [segments[0]]

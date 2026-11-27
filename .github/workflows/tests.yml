@@ -27,5 +27,8 @@ jobs:
       - name: Installer les dépendances
         run: python -m pip install -r requirements-dev.txt
 
-      - name: Lancer les tests
-        run: python -m pytest -v
+      - name: Vérifier le style du code (ruff)
+        run: python -m ruff check app tests
+
+      - name: Lancer les tests avec la couverture
+        run: python -m pytest -v --cov --cov-report=term-missing

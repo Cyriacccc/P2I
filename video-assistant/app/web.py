@@ -6,8 +6,8 @@ import shutil
 import threading
 import time
 import uuid
-from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from flask import (
     Flask,
@@ -23,7 +23,6 @@ from werkzeug.utils import secure_filename
 from app.analyze_video import PLAN_FILENAME, analyze_video
 from app.export import OUTPUT_FORMATS, export_best_of
 from app.video_analysis import read_video_metadata
-
 
 # --------------------------------------------------
 # CONFIGURATION
@@ -61,7 +60,7 @@ ARTIFACTS = {
     "thumbnail.png": "Miniature",
     "combined_plot.png": "Score fusionné audio + vidéo",
     "motion_plot.png": "Mouvement et coupures de scène",
-    "audio_plot.png": "Énergie audio",
+    "audio_plot.png": "Score audio (volume + attaques sonores)",
 }
 
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE
@@ -406,7 +405,7 @@ def source_path(job_id):
     return matches[0] if matches else None
 
 
-def process_reexport(job_id, segments, output_format):
+def process_reexport(job_id, segments, output_format, candidates=None):
     """Refait uniquement le montage avec les extraits choisis à la main."""
     try:
         source = source_path(job_id)
@@ -443,6 +442,9 @@ def process_reexport(job_id, segments, output_format):
 
         # Mémoriser la sélection dans le plan affiché par l'interface
         plan = job.get("plan") or {}
+
+        if candidates is not None:
+            plan["candidates"] = candidates
 
         for candidate in plan.get("candidates", []):
             candidate["selected"] = any(
@@ -487,6 +489,12 @@ def process_reexport(job_id, segments, output_format):
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+@app.route("/healthz")
+def healthz():
+    """Réponse légère : contrôle de santé Render et réveil du serveur avant une démo."""
+    return jsonify({"status": "ok", "active_jobs": len(active_jobs())}), 200
 
 
 @app.route("/favicon.ico")
@@ -704,6 +712,33 @@ def cancel_job(job_id):
 MAX_REEXPORT_SEGMENTS = 200
 
 
+def read_candidates(raw, duration):
+    """Valide la liste d'extraits envoyée par l'éditeur (ou None si absente/invalide)."""
+    if not isinstance(raw, list) or not raw or len(raw) > MAX_REEXPORT_SEGMENTS:
+        return None
+
+    candidates = []
+
+    try:
+        for item in raw:
+            start, end = float(item["start"]), float(item["end"])
+
+            if not 0 <= start < end <= duration + 0.5:
+                return None
+
+            candidates.append({
+                "start": round(start, 3),
+                "end": round(end, 3),
+                "selected": bool(item.get("selected")),
+                "score": float(item.get("score", 0)),
+            })
+
+    except (TypeError, ValueError, KeyError):
+        return None
+
+    return sorted(candidates, key=lambda candidate: candidate["start"])
+
+
 @app.route("/api/reexport/<job_id>", methods=["POST"])
 def reexport_job(job_id):
 
@@ -752,6 +787,10 @@ def reexport_job(job_id):
     if output_format not in OUTPUT_FORMATS:
         return jsonify({"error": "Format de sortie inconnu."}), 400
 
+    # Extraits affichés dans l'éditeur, avec leurs bornes éventuellement
+    # ajustées : mémorisés pour retrouver la frise telle que laissée.
+    candidates = read_candidates(data.get("candidates"), duration)
+
     update_job(
         job_id,
         status="queued",
@@ -760,7 +799,7 @@ def reexport_job(job_id):
         cancel_requested=False,
     )
 
-    executor.submit(process_reexport, job_id, segments, output_format)
+    executor.submit(process_reexport, job_id, segments, output_format, candidates)
 
     return jsonify({
         "success": True,
@@ -805,6 +844,21 @@ def download_video(job_id):
         download_name="best_of.mp4",
         conditional=True,
     )
+
+
+@app.route("/api/source/<job_id>", methods=["GET"])
+def source_video(job_id):
+    """Vidéo d'origine, pour revoir un extrait dans l'éditeur."""
+
+    if not valid_job_id(job_id):
+        return jsonify({"error": "Identifiant invalide."}), 400
+
+    path = source_path(job_id)
+
+    if path is None:
+        return jsonify({"error": "La vidéo source a expiré."}), 404
+
+    return send_file(path, conditional=True)
 
 
 @app.route("/api/artifact/<job_id>/<name>", methods=["GET"])

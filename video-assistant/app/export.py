@@ -5,7 +5,6 @@ from pathlib import Path
 
 from imageio_ffmpeg import get_ffmpeg_exe
 
-
 # Réglages d'encodage modifiables par variables d'environnement.
 # Valeurs par défaut adaptées à un petit serveur (peu de CPU et de RAM).
 EXPORT_PRESET = os.environ.get("EXPORT_PRESET", "veryfast")

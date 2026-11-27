@@ -278,14 +278,40 @@
             <span class="muted">PICK YOUR MOMENTS</span>
           </div>
           <p class="editor-help">
-            Chaque bloc est un extrait de ta vidéo. En vert : ceux du Best Of.
-            Clique pour en ajouter ou en retirer, puis refais le montage
-            (sans relancer l'analyse).
+            Chaque bloc est un extrait de ta vidéo ; en vert, ceux du Best Of.
+            Clique sur un bloc pour le revoir, l'inclure ou l'exclure, et tire
+            ses bords pour l'allonger ou le raccourcir. Refais ensuite le
+            montage (sans relancer l'analyse).
           </p>
           <div class="timeline" id="timeline" role="group" aria-label="Extraits de la vidéo"></div>
           <div class="timeline-scale">
             <span>0 s</span>
             <span id="timeline-end"></span>
+          </div>
+
+          <!-- EXTRAIT ACTIF -->
+          <div class="clip-panel" id="clip-panel" hidden>
+            <video id="source-video" preload="metadata" playsinline></video>
+            <div class="clip-controls">
+              <p class="clip-range" id="clip-range"></p>
+              <button type="button" class="secondary-button" id="clip-play">
+                ▶ Revoir l'extrait
+              </button>
+              <div class="clip-bounds">
+                <span>Début</span>
+                <button type="button" data-bound="start" data-delta="-0.5" aria-label="Avancer le début de 0,5 s">−0,5 s</button>
+                <button type="button" data-bound="start" data-delta="0.5" aria-label="Retarder le début de 0,5 s">+0,5 s</button>
+              </div>
+              <div class="clip-bounds">
+                <span>Fin</span>
+                <button type="button" data-bound="end" data-delta="-0.5" aria-label="Avancer la fin de 0,5 s">−0,5 s</button>
+                <button type="button" data-bound="end" data-delta="0.5" aria-label="Retarder la fin de 0,5 s">+0,5 s</button>
+              </div>
+              <label class="clip-include">
+                <input type="checkbox" id="clip-include">
+                Inclure dans le Best Of
+              </label>
+            </div>
           </div>
           <div class="editor-footer">
             <span id="selection-summary"></span>

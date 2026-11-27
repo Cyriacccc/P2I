@@ -1,29 +1,29 @@
 import csv
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 
 from app.analyze_audio import compute_audio_scores
 from app.export import export_best_of
-from app.thumbnail import generate_thumbnail
-from app.utils import normalize_signal
-from app.video_analysis import (
-    compute_motion_scores,
-    detect_scene_cuts,
-    build_scene_segments,
-)
-from app.visualisation import (
-    save_motion_plot,
-    save_audio_plot,
-    save_combined_plot,
-)
 from app.highlight_detection import (
     detect_highlights,
     prepare_clip,
     select_bestof_segments,
 )
-
+from app.thumbnail import generate_thumbnail
+from app.utils import normalize_signal
+from app.video_analysis import (
+    build_scene_segments,
+    compute_motion_scores,
+    detect_scene_cuts,
+)
+from app.visualisation import (
+    save_audio_plot,
+    save_combined_plot,
+    save_motion_plot,
+)
 
 # PARAMÈTRES GLOBAUX
 
@@ -38,6 +38,15 @@ MERGE_GAP_SECONDS = 1.0
 
 # Lissage du score fusionné (en secondes, indépendant de la cadence)
 SMOOTHING_SECONDS = 0.25
+
+# Seuil des moments forts calculé sur une fenêtre glissante (0 = global).
+# Légèrement meilleur sur les vidéos de démonstration (voir evaluate.py).
+LOCAL_WINDOW_SECONDS = float(os.environ.get("LOCAL_WINDOW_SECONDS", "30"))
+
+# Part des attaques sonores (flux spectral) dans le score audio
+# (0 = volume seul). Désactivé par défaut tant que l'évaluation sur de
+# vraies vidéos annotées n'a pas montré de gain (voir evaluate.py).
+ONSET_WEIGHT = float(os.environ.get("ONSET_WEIGHT", "0"))
 
 # Préparation des extraits (voir highlight_detection.prepare_clip)
 CLIP_PADDING_SECONDS = 0.5      # marge avant et après chaque moment fort
@@ -119,11 +128,12 @@ def compute_signals(video_path, report=None, stage=None):
 
     # Analyse audio (55 → 65 %)
     report("Analyse du son...", 55)
-    audio_array = compute_audio_scores(
+    audio_array, onset_array = compute_audio_scores(
         video_path,
         fps,
         progress_callback=stage(55, 65),
         expected_frames=frame_count,
+        with_onsets=True,
     )
 
     print("Taille motion_array :", len(motion_array))
@@ -132,6 +142,7 @@ def compute_signals(video_path, report=None, stage=None):
     return {
         "motion_array": motion_array,
         "audio_array": audio_array,
+        "onset_array": onset_array,
         "fps": fps,
         "frame_count": frame_count,
     }
@@ -152,10 +163,13 @@ def plan_bestof(
     min_bestof_duration=30.0,
     max_bestof_duration=60.0,
     verbose=True,
+    local_window_seconds=LOCAL_WINDOW_SECONDS,
+    onset_weight=ONSET_WEIGHT,
 ):
     """Choisit les extraits du Best Of à partir des signaux et des réglages."""
     motion_array = signals["motion_array"]
     audio_array = signals["audio_array"]
+    onset_array = signals.get("onset_array", np.array([]))
     fps = signals["fps"]
     frame_count = signals["frame_count"]
 
@@ -167,6 +181,13 @@ def plan_bestof(
 
         motion_norm = normalize_signal(motion_array)
         audio_norm = normalize_signal(audio_array)
+
+        # Score audio : volume, complété par les attaques sonores
+        if onset_weight > 0 and len(onset_array) >= min_length:
+            onset_norm = normalize_signal(onset_array[:min_length])
+            audio_norm = normalize_signal(
+                (1 - onset_weight) * audio_norm + onset_weight * onset_norm
+            )
 
         # Seuil audio
         audio_threshold = np.mean(audio_norm) + k_audio * np.std(audio_norm)
@@ -232,11 +253,12 @@ def plan_bestof(
         k_video_highlight=k_video_highlight,
         min_duration_seconds=MIN_HIGHLIGHT_DURATION_SECONDS,
         window_size=window_size,
+        local_window_seconds=local_window_seconds,
     )
 
     if verbose:
         print("\n🧠 ANALYSE FUSION")
-        print(f"Seuil : {dynamic_threshold:.2f}")
+        print(f"Seuil (moyen) : {np.mean(dynamic_threshold):.2f}")
         print(f"k_highlight : {k_video_highlight:.2f}")
 
         print("\n🎯 Moments forts :")

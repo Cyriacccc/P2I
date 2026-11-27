@@ -7,7 +7,6 @@ from app.highlight_detection import detect_highlights, select_bestof_segments
 from app.utils import merge_close_segments, normalize_signal
 from app.video_analysis import build_scene_segments, detect_scene_cuts
 
-
 FPS = 30
 
 
@@ -16,7 +15,7 @@ def total_frames(segments):
 
 
 def assert_sorted_without_overlap(segments):
-    for (_, end), (next_start, _) in zip(segments, segments[1:]):
+    for (_, end), (next_start, _) in zip(segments, segments[1:], strict=False):
         assert end <= next_start
 
 
@@ -251,3 +250,39 @@ def test_filler_scenes_are_ranked_by_score():
     )
 
     assert segments == [(2000, 2090)]
+
+
+# --------------------------------------------------
+# SEUIL LOCAL
+# --------------------------------------------------
+
+def test_local_threshold_finds_highlights_in_calm_passages():
+    # 1re minute très agitée, 2e minute calme avec un petit temps fort
+    rng = np.random.default_rng(0)
+    signal = np.concatenate([
+        0.6 + 0.3 * rng.random(60 * FPS),
+        0.05 + 0.01 * rng.random(60 * FPS),
+    ])
+    signal[90 * FPS: 92 * FPS] = 0.4   # temps fort du passage calme
+
+    global_moments, _, _ = detect_highlights(signal, FPS)
+    local_moments, _, threshold = detect_highlights(
+        signal, FPS, local_window_seconds=30
+    )
+
+    def finds_calm_highlight(moments):
+        return any(88 * FPS <= start <= 92 * FPS for start, _, _ in moments)
+
+    assert not finds_calm_highlight(global_moments)   # écrasé par la 1re minute
+    assert finds_calm_highlight(local_moments)
+    assert len(threshold) == len(signal)               # un seuil par image
+
+
+def test_local_threshold_ignores_noise_in_flat_passages():
+    rng = np.random.default_rng(1)
+    signal = 0.1 + 0.001 * rng.random(120 * FPS)   # bruit faible, aucun temps fort
+
+    moments, _, _ = detect_highlights(signal, FPS, local_window_seconds=30)
+
+    # Le plancher d'écart-type évite de prendre le bruit pour des moments forts
+    assert len(moments) <= 3

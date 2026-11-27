@@ -1,5 +1,25 @@
 import numpy as np
-from app.utils import moving_average, merge_close_segments
+
+from app.utils import merge_close_segments, moving_average
+
+
+def local_mean_std(signal, window_frames):
+    """Moyenne et écart-type glissants (fenêtre centrée, bords gérés)."""
+    kernel = np.ones(window_frames)
+    counts = np.convolve(np.ones(len(signal)), kernel, mode="same")
+
+    mean = np.convolve(signal, kernel, mode="same") / counts
+    mean_of_squares = np.convolve(signal ** 2, kernel, mode="same") / counts
+    std = np.sqrt(np.maximum(mean_of_squares - mean ** 2, 0.0))
+
+    return mean, std
+
+
+# Part minimale de l'écart-type global conservée par le seuil local :
+# dans un passage très calme, l'écart-type local est presque nul et le
+# moindre bruit dépasserait sinon le seuil.
+LOCAL_STD_FLOOR = 0.5
+
 
 # Détection des moments forts basés sur le score fusionné
 def detect_highlights(
@@ -8,12 +28,42 @@ def detect_highlights(
     k_video_highlight=0.7,
     min_duration_seconds=0.5,
     window_size=7,
+    local_window_seconds=0.0,
 ):
+    """
+    Repère les passages où le score lissé dépasse un seuil moyenne + k × écart-type.
+
+    local_window_seconds = 0 : seuil global, calculé sur toute la vidéo.
+    local_window_seconds > 0 : seuil local, calculé sur une fenêtre glissante.
+    Un moment fort est alors ce qui se distingue de son voisinage : les temps
+    forts d'un passage calme ne sont plus écrasés par un passage très agité
+    ailleurs dans la vidéo. Renvoie dans ce cas un seuil par image.
+    """
     # Lissage du signal pour réduire le bruit et éviter les faux pics
     smoothed_motion = moving_average(combined_array, window_size=window_size)
 
-    # Calcul d'un seuil dynamique basé sur la moyenne et l'écart-type du signal lissé
-    dynamic_threshold = np.mean(smoothed_motion) + k_video_highlight * np.std(smoothed_motion)
+    global_mean = np.mean(smoothed_motion)
+    global_std = np.std(smoothed_motion)
+    window_frames = int(local_window_seconds * fps)
+
+    if window_frames >= 3 and window_frames < len(smoothed_motion):
+        local_mean, local_std = local_mean_std(smoothed_motion, window_frames)
+        local_std = np.maximum(local_std, LOCAL_STD_FLOOR * global_std)
+
+        dynamic_threshold = local_mean + k_video_highlight * local_std
+
+        # Score d'un moment : de combien il dépasse son voisinage (en écarts-types)
+        prominence = (smoothed_motion - local_mean) / np.maximum(local_std, 1e-9)
+
+        def moment_score(start, end):
+            return float(np.mean(prominence[start:end]))
+
+    else:
+        # Seuil global, calculé sur toute la vidéo
+        dynamic_threshold = global_mean + k_video_highlight * global_std
+
+        def moment_score(start, end):
+            return float(np.mean(smoothed_motion[start:end]))
 
     # Récupération des frames dont le score dépasse le seuil
     high_motion_frames = np.where(smoothed_motion > dynamic_threshold)[0]
@@ -30,14 +80,12 @@ def detect_highlights(
             if frame - prev > 1:
                 # Conserve uniquement les segments assez longs pour être considérés comme des moments forts
                 if prev - start >= min_duration:
-                    segment_score = np.mean(smoothed_motion[start:prev])
-                    moments.append((start, prev, segment_score))
+                    moments.append((start, prev, moment_score(start, prev)))
                 start = frame
             prev = frame
-        
+
         if prev - start >= min_duration:
-            segment_score = np.mean(smoothed_motion[start:prev])
-            moments.append((start, prev, segment_score))
+            moments.append((start, prev, moment_score(start, prev)))
 
         # Trie les moments par score décroissant pour prioriser les plus pertinents
         moments = sorted(moments, key=lambda x: x[2], reverse=True)
@@ -210,7 +258,7 @@ def select_bestof_segments(
                 current_frames += length
 
     # 1. Moments forts, du meilleur score au moins bon
-    for start, end, score in moments:
+    for start, end, _score in moments:
         if current_frames >= max_frames:
             break
 

@@ -12,7 +12,8 @@ Video Assistant est un projet Python qui analyse une vidéo afin d'identifier de
 - Jauge de progression avec estimation du temps restant, annulation possible.
 - Prévisualisation et téléchargement du résultat.
 - Graphiques d'analyse (passages retenus surlignés) et miniature affichés sous le résultat.
-- Choix manuel des extraits sur une frise, puis nouveau montage sans relancer l'analyse.
+- Choix manuel des extraits sur une frise (aperçu, bornes réglables à la souris),
+  puis nouveau montage sans relancer l'analyse.
 - Formats de sortie : original, vertical 9:16 (TikTok, Reels) ou carré 1:1.
 - Historique des derniers Best Of (gardé dans le navigateur).
 
@@ -22,7 +23,8 @@ Video Assistant est un projet Python qui analyse une vidéo afin d'identifier de
    images + variation d'histogramme) et un score d'énergie audio, à 12 images
    par seconde.
 2. **Plan** (`plan_bestof`) : fusion pondérée des deux signaux, détection des
-   coupures de scène et des moments forts (seuils moyenne + k × écart-type).
+   coupures de scène et des moments forts (seuil moyenne + k × écart-type,
+   calculé sur une fenêtre glissante de 30 s).
 3. **Sélection** (`select_bestof_segments`) : les moments forts du meilleur au
    moins bon, avec une marge de 0,5 s, une durée minimale de 1,5 s par extrait
    et des bornes calées sur les coupures de scène proches ; complétés si besoin
@@ -94,7 +96,8 @@ Depuis le dossier `video-assistant` :
 
 ```bash
 python -m pip install -r requirements-dev.txt
-python -m pytest -v
+python -m ruff check app tests     # style du code
+python -m pytest -v --cov          # tests et couverture
 ```
 
 Les tests tournent aussi automatiquement sur GitHub à chaque push
@@ -124,7 +127,15 @@ le **F1**.
    ```
 
 Le tableau s'affiche dans le terminal et est enregistré dans
-`outputs/evaluation.csv`.
+`outputs/evaluation.csv`, avec un graphique `outputs/evaluation.png`.
+L'évaluation compare les trois préréglages et les variantes de l'algorithme
+(seuil global ou local, avec ou sans attaques sonores) pour mesurer l'apport
+de chaque amélioration.
+
+## Documentation
+
+- `docs/architecture.md` : schémas du pipeline et de l'application, choix techniques.
+- `docs/demo.md` : préparer la démonstration (liste de vérification, plan B).
 
 ## Déploiement sur Render
 
@@ -145,6 +156,8 @@ Variables d'environnement facultatives :
 - `EXPORT_PRESET` (défaut `veryfast`) et `EXPORT_THREADS` (défaut `1`) : encodage du Best Of.
 - `DECODE_THREADS` (défaut `1`) : fils de décodage pour l'analyse.
 - `ANALYSIS_FPS` (défaut `12`) : images par seconde analysées (le montage garde toutes les images).
+- `LOCAL_WINDOW_SECONDS` (défaut `30`) : fenêtre du seuil local des moments forts (`0` = seuil global).
+- `ONSET_WEIGHT` (défaut `0`) : part des attaques sonores dans le score audio (`0.5` pour les activer).
 - `EXPORT_MAX_SIZE` (défaut `1280`) : plus grand côté du Best Of exporté (`1920` pour du 1080p).
 - `JOB_RETENTION_HOURS` (défaut `6`) : durée de conservation des vidéos générées.
 - `MAX_VIDEO_DURATION_SECONDS` (défaut `600`) : durée maximale d'une vidéo envoyée (`0` = sans limite).
@@ -156,7 +169,8 @@ privilégier des vidéos courtes. Si le serveur est arrêté par manque de
 mémoire, l'interface l'indique après le redémarrage.
 
 Pour ne déployer que si les tests GitHub réussissent : dans Render,
-**Settings → Auto-Deploy → After CI Checks Pass**.
+**Settings → Auto-Deploy → After CI Checks Pass**. Indiquer aussi
+**Health Check Path** : `/healthz`.
 
 Le disque de Render est effacé à chaque redémarrage : l'historique affiché
 dans la page ne garde que des liens, valables tant que le serveur conserve

@@ -7,6 +7,7 @@ os.environ.setdefault("OPENCV_FFMPEG_CAPTURE_OPTIONS", "threads;1")
 import cv2
 import numpy as np
 
+
 # Génère une miniature (thumbnail) représentative d'un moment fort de la vidéo
 def generate_thumbnail(video_path, moment, motion_array, output_dir=None, fps=None):
     start, end, score = moment

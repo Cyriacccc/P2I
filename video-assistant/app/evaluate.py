@@ -31,7 +31,6 @@ from pathlib import Path
 
 from app.analyze_video import compute_signals, plan_bestof
 
-
 # Mêmes valeurs que l'interface web et cli.py
 PRESETS = {
     "sensible": {"k_audio": 0.4, "k_video_cut": 1.5, "k_video_highlight": 0.5},
@@ -104,13 +103,45 @@ def score(selected, annotated):
     return precision, recall, f1
 
 
+# --------------------------------------------------
+# CONFIGURATIONS COMPARÉES
+# --------------------------------------------------
+
+PRESET_LABELS = {"sensible": "Sensible", "equilibre": "Équilibré", "strict": "Strict"}
+
+# Les préréglages utilisent les réglages par défaut de l'algorithme
+# (LOCAL_WINDOW_SECONDS, ONSET_WEIGHT dans analyze_video.py).
+
+# Variantes de l'algorithme (avec le préréglage équilibré) : chaque
+# amélioration est mesurée séparément, puis combinée.
+VARIANTS = {
+    "v1 (seuil global, volume)": {"local_window_seconds": 0, "onset_weight": 0},
+    "+ seuil local": {"local_window_seconds": 30, "onset_weight": 0},
+    "+ attaques sonores": {"local_window_seconds": 0, "onset_weight": 0.5},
+    "seuil local + attaques": {"local_window_seconds": 30, "onset_weight": 0.5},
+}
+
+
+def configurations():
+    """Préréglages (algorithme actuel), puis variantes de l'algorithme."""
+    configs = {
+        f"préréglage {PRESET_LABELS[name]}": settings
+        for name, settings in PRESETS.items()
+    }
+
+    for name, options in VARIANTS.items():
+        configs[name] = {**PRESETS["equilibre"], **options}
+
+    return configs
+
+
 def evaluate_video(video_path, annotations, min_duration, max_duration):
-    """Renvoie une ligne de résultats par préréglage."""
+    """Renvoie une ligne de résultats par configuration."""
     signals = compute_signals(str(video_path))
     fps = signals["fps"]
     rows = []
 
-    for preset, settings in PRESETS.items():
+    for config, settings in configurations().items():
         plan = plan_bestof(
             signals,
             min_bestof_duration=min_duration,
@@ -124,7 +155,7 @@ def evaluate_video(video_path, annotations, min_duration, max_duration):
 
         rows.append({
             "video": Path(video_path).name,
-            "preset": preset,
+            "config": config,
             "bestof_seconds": round(total_length(selected), 1),
             "precision": round(precision, 3),
             "recall": round(recall, 3),
@@ -134,9 +165,98 @@ def evaluate_video(video_path, annotations, min_duration, max_duration):
     return rows
 
 
+def average_rows(rows):
+    """Moyenne de chaque configuration sur toutes les vidéos."""
+    averages = []
+
+    for config in configurations():
+        config_rows = [row for row in rows if row["config"] == config]
+        count = len(config_rows)
+
+        averages.append({
+            "video": "MOYENNE",
+            "config": config,
+            "bestof_seconds": round(sum(r["bestof_seconds"] for r in config_rows) / count, 1),
+            **{
+                key: round(sum(r[key] for r in config_rows) / count, 3)
+                for key in ("precision", "recall", "f1")
+            },
+        })
+
+    return averages
+
+
+# --------------------------------------------------
+# GRAPHIQUE POUR LE RAPPORT
+# --------------------------------------------------
+
+# Palette catégorielle validée (daltonisme) ; motifs pour l'impression N&B
+METRICS = [
+    ("precision", "Précision", "#257de0", ""),
+    ("recall", "Rappel", "#f47230", "//"),
+    ("f1", "F1", "#00b894", "\\\\"),
+]
+
+
+def save_chart(averages, path, video_count):
+    """Barres groupées précision / rappel / F1 par configuration."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import numpy as np
+
+    labels = [row["config"] for row in averages]
+    x = np.arange(len(labels))
+    width = 0.26
+
+    fig, ax = plt.subplots(figsize=(11, 5.2))
+
+    for index, (key, name, color, hatch) in enumerate(METRICS):
+        values = [row[key] for row in averages]
+        bars = ax.bar(
+            x + (index - 1) * width, values, width,
+            label=name, color=color, hatch=hatch,
+            edgecolor="white", linewidth=2,   # espace entre barres voisines
+        )
+
+        # Valeur affichée seulement pour F1 (la mesure de synthèse)
+        if key == "f1":
+            ax.bar_label(bars, fmt="%.2f", padding=3, fontsize=9, color="#333333")
+
+    # Séparer visuellement préréglages et variantes
+    split = len(PRESETS) - 0.5
+    ax.axvline(split, color="#bbbbbb", linewidth=1)
+
+    ax.set_xticks(x, labels, rotation=18, ha="right")
+    ax.set_ylim(0, 1.08)
+    ax.set_ylabel("Score (0 à 1)")
+    ax.set_title(
+        f"Qualité du Best Of face aux annotations ({video_count} vidéo"
+        f"{'s' if video_count > 1 else ''})",
+        loc="left", fontweight="bold",
+    )
+
+    ax.grid(axis="y", color="#e6e6e6", linewidth=0.8)
+    ax.set_axisbelow(True)
+
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.32), ncol=3, frameon=False)
+
+    fig.tight_layout()
+    fig.savefig(path, dpi=150)
+    plt.close(fig)
+
+
+# --------------------------------------------------
+# PROGRAMME PRINCIPAL
+# --------------------------------------------------
+
 def main(argv=None):
     parser = argparse.ArgumentParser(
-        description="Évalue les préréglages sur des vidéos annotées.",
+        description="Évalue les préréglages et variantes sur des vidéos annotées.",
     )
     parser.add_argument(
         "pairs",
@@ -148,7 +268,7 @@ def main(argv=None):
     parser.add_argument(
         "--output",
         default="outputs/evaluation.csv",
-        help="fichier CSV des résultats",
+        help="fichier CSV des résultats (le graphique est enregistré à côté)",
     )
     args = parser.parse_args(argv)
 
@@ -156,35 +276,26 @@ def main(argv=None):
         parser.error("Donne les fichiers par paires : vidéo puis annotations.")
 
     rows = []
+    pairs = list(zip(args.pairs[::2], args.pairs[1::2], strict=True))
 
-    for video, annotation in zip(args.pairs[::2], args.pairs[1::2]):
+    for video, annotation in pairs:
         print(f"\n▶️ {video}", file=sys.stderr)
         rows += evaluate_video(video, read_annotations(annotation), args.min, args.max)
 
-    # Moyenne par préréglage sur toutes les vidéos
-    for preset in PRESETS:
-        preset_rows = [row for row in rows if row["preset"] == preset]
-
-        rows.append({
-            "video": "MOYENNE",
-            "preset": preset,
-            "bestof_seconds": round(
-                sum(row["bestof_seconds"] for row in preset_rows) / len(preset_rows), 1
-            ),
-            **{
-                key: round(sum(row[key] for row in preset_rows) / len(preset_rows), 3)
-                for key in ("precision", "recall", "f1")
-            },
-        })
+    averages = average_rows(rows)
+    rows += averages
 
     # Tableau lisible dans le terminal
-    header = f"{'vidéo':<28}{'préréglage':<12}{'durée (s)':>10}{'précision':>11}{'rappel':>9}{'F1':>8}"
+    header = (
+        f"{'vidéo':<22}{'configuration':<28}{'durée (s)':>10}"
+        f"{'précision':>11}{'rappel':>9}{'F1':>8}"
+    )
     print("\n" + header)
     print("-" * len(header))
 
     for row in rows:
         print(
-            f"{row['video'][:27]:<28}{row['preset']:<12}"
+            f"{row['video'][:21]:<22}{row['config'][:27]:<28}"
             f"{row['bestof_seconds']:>10}{row['precision']:>11.3f}"
             f"{row['recall']:>9.3f}{row['f1']:>8.3f}"
         )
@@ -197,7 +308,11 @@ def main(argv=None):
         writer.writeheader()
         writer.writerows(rows)
 
+    chart = output.with_suffix(".png")
+    save_chart(averages, chart, len(pairs))
+
     print(f"\n📄 Résultats enregistrés : {output}")
+    print(f"📊 Graphique enregistré : {chart}")
 
 
 if __name__ == "__main__":
