@@ -8,7 +8,7 @@ from imageio_ffmpeg import get_ffmpeg_exe
 # Réglages d'encodage modifiables par variables d'environnement.
 # Valeurs par défaut adaptées à un petit serveur (peu de CPU et de RAM).
 EXPORT_PRESET = os.environ.get("EXPORT_PRESET", "veryfast")
-EXPORT_THREADS = os.environ.get("EXPORT_THREADS", "2")
+EXPORT_THREADS = os.environ.get("EXPORT_THREADS", "1")
 # Plus grand côté de la vidéo exportée (1280 = 720p en paysage).
 EXPORT_MAX_SIZE = int(os.environ.get("EXPORT_MAX_SIZE", "1280"))
 

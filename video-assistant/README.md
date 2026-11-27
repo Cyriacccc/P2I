@@ -13,7 +13,7 @@ Video Assistant est un projet Python qui analyse une vidéo afin d'identifier de
 
 ## Technologies
 
-Python, Flask, OpenCV, NumPy, Pandas, Matplotlib et MoviePy.
+Python, Flask, OpenCV, NumPy, Pandas, Matplotlib et ffmpeg (via imageio-ffmpeg).
 
 ## Installation locale
 
@@ -93,7 +93,8 @@ ils remplaceraient ces réglages.
 
 Variables d'environnement facultatives :
 
-- `EXPORT_PRESET` (défaut `veryfast`) et `EXPORT_THREADS` (défaut `2`) : encodage du Best Of.
+- `EXPORT_PRESET` (défaut `veryfast`) et `EXPORT_THREADS` (défaut `1`) : encodage du Best Of.
+- `DECODE_THREADS` (défaut `1`) : fils de décodage pour l'analyse.
 - `JOB_RETENTION_HOURS` (défaut `6`) : durée de conservation des vidéos générées.
 
 Sur l'offre gratuite (512 Mo de RAM, CPU partagé), le traitement est lent :

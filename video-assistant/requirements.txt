@@ -5,6 +5,5 @@ pandas
 tqdm
 matplotlib
 Flask
-moviepy
 gunicorn
 imageio-ffmpeg

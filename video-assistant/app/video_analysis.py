@@ -17,7 +17,7 @@ from app.utils import normalize_signal
 # normalisés ensuite, la détection reste équivalente.
 ANALYSIS_WIDTH = 640
 ANALYSIS_HEIGHT = 360
-DECODE_THREADS = os.environ.get("DECODE_THREADS", "2")
+DECODE_THREADS = os.environ.get("DECODE_THREADS", "1")
 
 
 def read_video_metadata(video_path):

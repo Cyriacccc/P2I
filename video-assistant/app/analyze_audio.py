@@ -57,7 +57,7 @@ def compute_audio_scores(video_path, fps):
 
             chunk = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
 
-            # Énergie moyenne (même échelle [-1, 1] que MoviePy)
+            # Énergie moyenne (ramenée à l'échelle [-1, 1])
             energy = np.mean(np.abs(chunk)) / 32768.0
             audio_scores.append(energy)
 
