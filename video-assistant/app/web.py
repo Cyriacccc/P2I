@@ -142,6 +142,25 @@ def cleanup_old_files():
 mark_interrupted_jobs()
 
 
+@app.context_processor
+def inject_static_url():
+    """
+    Fournit static_url() aux templates : ajoute la date de modification
+    du fichier à son adresse (?v=...). Après chaque déploiement l'adresse
+    change, donc le navigateur recharge le CSS/JS au lieu de garder
+    l'ancienne version en cache.
+    """
+    def static_url(filename):
+        try:
+            version = int((APP_DIR / "static" / filename).stat().st_mtime)
+        except OSError:
+            version = 0
+
+        return url_for("static", filename=filename, v=version)
+
+    return {"static_url": static_url}
+
+
 # --------------------------------------------------
 # TRAITEMENT VIDÉO EN ARRIÈRE-PLAN
 # --------------------------------------------------
