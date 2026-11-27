@@ -77,6 +77,29 @@ Depuis le dossier `video-assistant` :
 python -m pytest -v
 ```
 
+## Déploiement sur Render
+
+Réglages du service Web Render :
+
+- **Root Directory** : `video-assistant`
+- **Build Command** : `pip install -r requirements.txt`
+- **Start Command** : `gunicorn app.web:app`
+
+Le fichier `gunicorn.conf.py` est chargé automatiquement et configure :
+un seul processus (les tâches et la mémoire sont partagées), 4 threads,
+un délai de 600 s (au lieu de 30 s) et l'écoute sur le port fourni par Render.
+Ne pas ajouter `-w`/`--workers` ni `--timeout` à la commande de démarrage :
+ils remplaceraient ces réglages.
+
+Variables d'environnement facultatives :
+
+- `EXPORT_PRESET` (défaut `veryfast`) et `EXPORT_THREADS` (défaut `2`) : encodage du Best Of.
+- `JOB_RETENTION_HOURS` (défaut `6`) : durée de conservation des vidéos générées.
+
+Sur l'offre gratuite (512 Mo de RAM, CPU partagé), le traitement est lent :
+privilégier des vidéos courtes. Si le serveur est arrêté par manque de
+mémoire, l'interface l'indique après le redémarrage.
+
 ## Limites
 
 Le temps de traitement dépend des ressources disponibles. Un hébergement public devra être configuré pour gérer les limites de taille des fichiers, la mémoire, la durée des analyses et le stockage temporaire.

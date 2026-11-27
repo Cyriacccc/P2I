@@ -23,8 +23,14 @@ def save_motion_plot(output_dir, motion_norm, video_cut_threshold, scene_cuts):
         label="Seuil",
     )
 
-    for cut in scene_cuts:
-        plt.axvline(x=cut, color="g", linestyle=":", alpha=0.7)
+    # Une seule collection de lignes (bien plus léger qu'un axvline par coupure)
+    if len(scene_cuts) > 0:
+        ax = plt.gca()
+        ax.vlines(
+            scene_cuts, 0, 1,
+            transform=ax.get_xaxis_transform(),
+            colors="g", linestyles=":", alpha=0.7,
+        )
 
     plt.title("Analyse du Mouvement Vidéo")
     plt.xlabel("Frame Index")
@@ -56,8 +62,13 @@ def save_audio_plot(base_path, audio_norm, audio_threshold, audio_peaks):
         label="Seuil audio",
     )
 
-    for peak in audio_peaks:
-        plt.axvline(x=peak, color="orange", linestyle=":", alpha=0.6)
+    if len(audio_peaks) > 0:
+        ax = plt.gca()
+        ax.vlines(
+            audio_peaks, 0, 1,
+            transform=ax.get_xaxis_transform(),
+            colors="orange", linestyles=":", alpha=0.6,
+        )
 
     plt.title("Analyse Audio")
     plt.xlabel("Frame Index")

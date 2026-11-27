@@ -98,14 +98,22 @@ def analyze_video(
     max_scene_duration=MAX_SCENE_DURATION_SECONDS,
     min_bestof_duration=30.0,
     max_bestof_duration=60.0,
+    progress_callback=None,
 ):
+    def report(message):
+        print(f"▶️ {message}", flush=True)
+        if progress_callback is not None:
+            progress_callback(message)
+
     # 1. Analyse vidéo
+    report("Analyse du mouvement...")
     motion_array, fps, frame_count = compute_motion_scores(video_path)
 
     if motion_array is None or len(motion_array) == 0:
         raise ValueError("Impossible d'analyser cette vidéo.")
 
     # 2. Analyse audio
+    report("Analyse du son...")
     audio_array = compute_audio_scores(video_path, fps)
 
     print("Taille motion_array :", len(motion_array))
@@ -201,24 +209,33 @@ def analyze_video(
        artifacts_dir = Path(artifacts_dir)
 
     artifacts_dir.mkdir(parents=True, exist_ok=True)
-    export_scene_cuts_csv(artifacts_dir, scene_cuts, motion_array, fps)
+    # Les fichiers annexes (CSV, graphiques) ne doivent jamais faire
+    # échouer la génération du Best Of.
+    try:
+        export_scene_cuts_csv(artifacts_dir, scene_cuts, motion_array, fps)
 
-    # 7. Génération des graphiques
-    save_motion_plot(artifacts_dir, motion_norm, threshold, scene_cuts)
-    save_audio_plot(artifacts_dir, audio_norm, audio_threshold, audio_peaks)
+        # 7. Génération des graphiques
+        save_motion_plot(artifacts_dir, motion_norm, threshold, scene_cuts)
+        save_audio_plot(
+            artifacts_dir, audio_norm, audio_threshold, audio_peaks
+        )
 
-    smoothed_motion = moving_average(
-        combined_array,
-        window_size=PLOT_WINDOW_SIZE,
-    )
-    dynamic_threshold = (
-        np.mean(smoothed_motion)
-        + k_video_highlight * np.std(smoothed_motion)
-    )
+        smoothed_motion = moving_average(
+            combined_array,
+            window_size=PLOT_WINDOW_SIZE,
+        )
+        dynamic_threshold = (
+            np.mean(smoothed_motion)
+            + k_video_highlight * np.std(smoothed_motion)
+        )
 
-    save_combined_plot(artifacts_dir, smoothed_motion, dynamic_threshold)
+        save_combined_plot(artifacts_dir, smoothed_motion, dynamic_threshold)
+
+    except Exception as error:
+        print(f"⚠️ Fichiers d'analyse non générés : {error!r}", flush=True)
 
     # 8. Détection des moments forts
+    report("Détection des moments forts...")
     moments, smoothed_motion, dynamic_threshold = detect_highlights(
         combined_array,
         fps,
@@ -259,20 +276,25 @@ def analyze_video(
     )
 
     # 10. Export du Best Of
+    report("Montage et encodage du Best Of...")
     output_path = export_best_of(
         video_path,
         selected_moments,
         output_name=output_name,
+        fps=fps,
     )
 
     # 11. Génération de la miniature
     if len(moments) > 0:
-         generate_thumbnail(
-     video_path,
-     moments[0],
-     motion_array,
-     output_dir=artifacts_dir,
-)
+        try:
+            generate_thumbnail(
+                video_path,
+                moments[0],
+                motion_array,
+                output_dir=artifacts_dir,
+            )
+        except Exception as error:
+            print(f"⚠️ Miniature non générée : {error!r}", flush=True)
     else:
         print("⚠️ Pas de miniature (aucun moment fort)")
 

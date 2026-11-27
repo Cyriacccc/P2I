@@ -1,7 +1,23 @@
 
 import io
+import time
 
 import app.web as web
+
+
+def wait_for_job(client, status_url, timeout=10):
+    """Interroge le suivi jusqu'à la fin de la tâche."""
+    deadline = time.time() + timeout
+
+    while time.time() < deadline:
+        data = client.get(status_url).get_json()
+
+        if data["status"] in {"completed", "failed"}:
+            return data
+
+        time.sleep(0.05)
+
+    raise AssertionError("La tâche ne s'est pas terminée à temps.")
 
 
 def setup_test_app(tmp_path, monkeypatch):
@@ -90,10 +106,13 @@ def test_generates_and_serves_video(
         content_type="multipart/form-data",
     )
 
-    assert response.status_code == 200
+    assert response.status_code == 202
 
     data = response.get_json()
     assert data["success"] is True
+
+    data = wait_for_job(client, data["status_url"])
+    assert data["status"] == "completed"
 
     preview = client.get(data["preview_url"])
     assert preview.status_code == 200
@@ -129,5 +148,18 @@ def test_handles_analysis_error(
         content_type="multipart/form-data",
     )
 
-    assert response.status_code == 500
-    assert "error" in response.get_json()
+    assert response.status_code == 202
+
+    data = wait_for_job(client, response.get_json()["status_url"])
+    assert data["status"] == "failed"
+    assert "Simulated failure" in data["message"]
+
+
+def test_interrupted_job_is_reported_as_failed(monkeypatch, tmp_path):
+    client, _ = setup_test_app(tmp_path, monkeypatch)
+
+    web.write_job("abc123", {"status": "processing", "message": "..."})
+    web.mark_interrupted_jobs()
+
+    data = client.get("/api/status/abc123").get_json()
+    assert data["status"] == "failed"

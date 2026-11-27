@@ -2,6 +2,27 @@ import cv2
 import numpy as np
 from app.utils import normalize_signal
 
+# Largeur maximale des images analysées : les vidéos HD sont réduites
+# pour accélérer fortement l'analyse sur un serveur peu puissant.
+# Les scores étant normalisés ensuite, la détection reste équivalente.
+ANALYSIS_MAX_WIDTH = 640
+
+
+def to_analysis_gray(frame):
+    """Convertit une frame en niveaux de gris, réduite si nécessaire."""
+    height, width = frame.shape[:2]
+
+    if width > ANALYSIS_MAX_WIDTH:
+        new_height = max(1, int(height * ANALYSIS_MAX_WIDTH / width))
+        frame = cv2.resize(
+            frame,
+            (ANALYSIS_MAX_WIDTH, new_height),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    return cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+
+
 # Calcule un score de mouvement pour chaque frame de la vidéo
 def compute_motion_scores(video_path):
     cap = cv2.VideoCapture(video_path)
@@ -15,6 +36,10 @@ def compute_motion_scores(video_path):
     fps = cap.get(cv2.CAP_PROP_FPS)
     frame_count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
+    # Valeur de secours si les métadonnées ne donnent pas de FPS valide
+    if not fps or fps <= 0 or fps > 240:
+        fps = 30.0
+
     print("📊 Analyse en cours...")
     print(f"Frames totales : {frame_count}")
     print(f"FPS : {fps}")
@@ -26,7 +51,7 @@ def compute_motion_scores(video_path):
         return None, None, None
     
     # Conversion en niveaux de gris pour simplifier l'analyse
-    prev_gray = cv2.cvtColor(prev_frame, cv2.COLOR_BGR2GRAY)
+    prev_gray = to_analysis_gray(prev_frame)
     # Calcul de l'histogramme initial pour comparer les variations visuelles globales
     prev_hist = cv2.calcHist([prev_gray], [0], None, [256], [0, 256])
     prev_hist = cv2.normalize(prev_hist, prev_hist).flatten()
@@ -39,11 +64,11 @@ def compute_motion_scores(video_path):
         if not ret:
             break
         # Affichage périodique de la progression
-        if frame_index % 100 == 0:
+        if frame_index % 100 == 0 and frame_count > 0:
             progress = frame_index / frame_count * 100
             print(f"Progression : {progress:.1f}%")
 
-        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gray = to_analysis_gray(frame)
 
         # Histogramme de la frame courante
         hist = cv2.calcHist([gray], [0], None, [256], [0, 256])
@@ -67,6 +92,12 @@ def compute_motion_scores(video_path):
 
     # Conversion en tableau NumPy pour faciliter les traitements ultérieurs
     motion_array = np.array(motion_scores)
+
+    # Certains conteneurs (webm, mkv...) annoncent un nombre de frames
+    # erroné : on utilise alors le nombre de frames réellement lues.
+    if frame_count <= 0 or abs(frame_count - frame_index) > fps:
+        frame_count = frame_index
+
     return motion_array, fps, frame_count
 
 # Détecte les coupures de scène à partir des pics du signal de mouvement

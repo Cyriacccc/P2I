@@ -294,18 +294,44 @@ generateButton.addEventListener("click", async () => {
         // ==================================================
 
         let completed = false;
+        let pollFailures = 0;
+        const MAX_POLL_FAILURES = 10;
 
         while (!completed) {
 
             // Attendre 2,5 secondes entre les vérifications
             await wait(2500);
 
-            const statusResponse = await fetch(data.status_url, {
-                method: "GET",
-                cache: "no-store"
-            });
+            let statusData;
 
-            const statusData = await readJsonResponse(statusResponse);
+            try {
+                const statusResponse = await fetch(data.status_url, {
+                    method: "GET",
+                    cache: "no-store"
+                });
+
+                // Erreur passagère du proxy de l'hébergeur (502/503/504) :
+                // on réessaie au lieu d'abandonner la génération.
+                if ([502, 503, 504].includes(statusResponse.status)) {
+                    throw new Error(`HTTP ${statusResponse.status}`);
+                }
+
+                statusData = await readJsonResponse(statusResponse);
+                pollFailures = 0;
+
+            } catch (pollError) {
+                if (pollError instanceof TypeError || /^HTTP 50[234]$/.test(pollError.message)) {
+                    pollFailures += 1;
+
+                    if (pollFailures <= MAX_POLL_FAILURES) {
+                        notice.textContent =
+                            "Connexion au serveur perdue, nouvelle tentative...";
+                        continue;
+                    }
+                }
+
+                throw pollError;
+            }
 
 
             // La tâche est en attente
@@ -401,5 +427,3 @@ generateButton.addEventListener("click", async () => {
         buttonLabel.textContent = "GÉNÉRER MON BEST OF";
     }
 });
-```
-```

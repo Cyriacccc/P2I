@@ -1,38 +1,74 @@
+import subprocess
+
 import numpy as np
-from moviepy import VideoFileClip
+from imageio_ffmpeg import get_ffmpeg_exe
+
+
+AUDIO_SAMPLE_RATE = 22050
 
 
 # Calcule un score audio (énergie) par frame vidéo
 def compute_audio_scores(video_path, fps):
-    video = VideoFileClip(video_path)
+    """
+    Lit la piste audio en flux (mono, 22050 Hz) avec ffmpeg et calcule
+    l'énergie moyenne de chaque tranche correspondant à une frame vidéo.
 
-    # Vérifie la présence d'une piste audio
-    if video.audio is None:
-        print("⚠️ Pas de piste audio détectée")
-        video.close()
+    Le signal n'est jamais chargé entièrement en mémoire : cela évite
+    de saturer la RAM des petits serveurs (ex. 512 Mo sur Render).
+    """
+    # Nombre d'échantillons audio correspondant à une frame vidéo
+    samples_per_frame = int(AUDIO_SAMPLE_RATE / fps)
+
+    if samples_per_frame <= 0:
         return np.array([])
 
-    # Extraction du signal audio (échantillonné à 22050 Hz)
-    audio = video.audio.to_soundarray(fps=22050)
+    command = [
+        get_ffmpeg_exe(),
+        "-v", "error",
+        "-i", str(video_path),
+        "-vn",                          # ignorer la vidéo
+        "-ac", "1",                     # conversion en mono
+        "-ar", str(AUDIO_SAMPLE_RATE),  # rééchantillonnage
+        "-f", "s16le",                  # PCM 16 bits brut
+        "-",
+    ]
 
-    # Conversion en mono si audio stéréo (moyenne des canaux)
-    if len(audio.shape) > 1:
-        audio = np.mean(audio, axis=1)
+    process = subprocess.Popen(
+        command,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
 
-    # Nombre d'échantillons audio correspondant à une frame vidéo
-    samples_per_frame = int(22050 / fps)
     audio_scores = []
+    chunk_bytes = samples_per_frame * 2  # 2 octets par échantillon int16
 
-    # Découpage du signal audio en segments synchronisés avec les frames vidéo
-    for i in range(0, len(audio), samples_per_frame):
-        chunk = audio[i:i + samples_per_frame]
+    try:
+        while True:
+            raw = process.stdout.read(chunk_bytes)
 
-        if len(chunk) > 0:
-            # Calcul de l'énergie moyenne (intensité sonore)
-            energy = np.mean(np.abs(chunk))
+            if not raw:
+                break
+
+            # Ignore un éventuel octet orphelin en fin de flux
+            raw = raw[: len(raw) - (len(raw) % 2)]
+
+            if not raw:
+                break
+
+            chunk = np.frombuffer(raw, dtype=np.int16).astype(np.float32)
+
+            # Énergie moyenne (même échelle [-1, 1] que MoviePy)
+            energy = np.mean(np.abs(chunk)) / 32768.0
             audio_scores.append(energy)
 
-    video.close()
+    finally:
+        process.stdout.close()
+        process.wait()
+
+    if not audio_scores:
+        # ffmpeg ne produit rien quand la vidéo n'a pas de piste audio
+        print("⚠️ Pas de piste audio détectée")
+        return np.array([])
 
     # Retourne un tableau contenant un score audio par frame
     return np.array(audio_scores)

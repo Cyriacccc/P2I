@@ -1,7 +1,10 @@
 
+import json
 import os
-import uuid
+import shutil
 import threading
+import time
+import uuid
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
 
@@ -26,6 +29,9 @@ OUTPUT_DIR = PROJECT_DIR / "outputs"
 ALLOWED_EXTENSIONS = {"mp4", "mov", "avi", "mkv", "webm"}
 MAX_UPLOAD_SIZE = 500 * 1024 * 1024
 
+# Durée de conservation des Best Of générés (le disque Render est limité).
+JOB_RETENTION_SECONDS = int(os.environ.get("JOB_RETENTION_HOURS", "6")) * 3600
+
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE
 
 UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
@@ -34,9 +40,9 @@ OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
 # Une seule analyse à la fois pour limiter la consommation mémoire.
 executor = ThreadPoolExecutor(max_workers=1)
 
-# Les tâches sont conservées en mémoire.
-# Attention : elles sont perdues si le processus redémarre.
-jobs = {}
+# L'état des tâches est enregistré sur disque (un fichier JSON par tâche)
+# et non plus seulement en mémoire : il reste lisible si le serveur
+# redémarre ou si plusieurs processus gunicorn répondent aux requêtes.
 jobs_lock = threading.Lock()
 
 
@@ -51,11 +57,89 @@ def allowed_file(filename):
     )
 
 
+def jobs_dir():
+    path = OUTPUT_DIR / "jobs"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def job_path(job_id):
+    return jobs_dir() / f"{job_id}.json"
+
+
+def read_job(job_id):
+    try:
+        with open(job_path(job_id), encoding="utf-8") as file:
+            return json.load(file)
+    except (OSError, ValueError):
+        return None
+
+
+def write_job(job_id, data):
+    """Écrit l'état d'une tâche de façon atomique."""
+    path = job_path(job_id)
+    temp_path = path.with_suffix(".tmp")
+
+    with open(temp_path, "w", encoding="utf-8") as file:
+        json.dump(data, file)
+
+    os.replace(temp_path, path)
+
+
 def update_job(job_id, **values):
     """Met à jour les informations d'une tâche de manière sécurisée."""
     with jobs_lock:
-        if job_id in jobs:
-            jobs[job_id].update(values)
+        job = read_job(job_id)
+
+        if job is None:
+            return
+
+        job.update(values)
+        job["updated_at"] = time.time()
+        write_job(job_id, job)
+
+
+def mark_interrupted_jobs():
+    """
+    Au démarrage, une tâche encore « en cours » signifie que le processus
+    précédent a été arrêté pendant le traitement (le plus souvent par
+    manque de mémoire sur l'hébergeur).
+    """
+    for path in jobs_dir().glob("*.json"):
+        job = read_job(path.stem)
+
+        if job and job.get("status") in {"queued", "processing"}:
+            job.update(
+                status="failed",
+                message=(
+                    "Le serveur a redémarré pendant la génération "
+                    "(probablement par manque de mémoire). "
+                    "Essaie avec une vidéo plus courte ou plus légère."
+                ),
+            )
+            write_job(path.stem, job)
+
+
+def cleanup_old_files():
+    """Supprime les vidéos et résultats plus anciens que la rétention."""
+    limit = time.time() - JOB_RETENTION_SECONDS
+
+    for folder in (UPLOAD_DIR, OUTPUT_DIR, jobs_dir()):
+        for path in folder.iterdir():
+            try:
+                if path.name == "jobs" or path.stat().st_mtime > limit:
+                    continue
+
+                if path.is_dir():
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    path.unlink()
+
+            except OSError:
+                pass
+
+
+mark_interrupted_jobs()
 
 
 # --------------------------------------------------
@@ -75,6 +159,9 @@ def process_video(job_id, input_path, settings):
             message="Analyse du mouvement et du son...",
         )
 
+        def on_progress(message):
+            update_job(job_id, message=message)
+
         print(
             f"🎬 [{job_id}] Début de l'analyse vidéo",
             flush=True,
@@ -93,6 +180,7 @@ def process_video(job_id, input_path, settings):
             artifacts_dir=artifacts_dir,
             min_bestof_duration=settings["min_bestof_duration"],
             max_bestof_duration=settings["max_bestof_duration"],
+            progress_callback=on_progress,
         )
 
         print(
@@ -138,11 +226,8 @@ def process_video(job_id, input_path, settings):
         update_job(
             job_id,
             status="failed",
-            message=(
-                "La génération a échoué. "
-                "Consulte les logs Render pour identifier l'erreur."
-            ),
-            error=str(error),
+            message=f"La génération a échoué : {error}",
+            error=repr(error),
         )
 
     finally:
@@ -292,6 +377,9 @@ def generate_best_of():
             )
         }), 400
 
+    # Libérer de la place sur le disque avant une nouvelle génération.
+    cleanup_old_files()
+
     # Créer un identifiant unique pour cette génération.
     job_id = uuid.uuid4().hex
 
@@ -311,10 +399,12 @@ def generate_best_of():
 
         # Enregistrer l'état initial de la tâche.
         with jobs_lock:
-            jobs[job_id] = {
+            write_job(job_id, {
                 "status": "queued",
                 "message": "Vidéo reçue. En attente de l'analyse...",
-            }
+                "created_at": time.time(),
+                "updated_at": time.time(),
+            })
 
         # Lancer le traitement en arrière-plan.
         executor.submit(
@@ -341,8 +431,8 @@ def generate_best_of():
             "message": "La génération a démarré.",
         }), 202
 
-    except Exception:
-        print(f"========== ERREUR TRAITEMENT : {e!r} ==========", flush=True)
+    except Exception as error:
+        print(f"========== ERREUR DÉMARRAGE : {error!r} ==========", flush=True)
         app.logger.exception(
             "Impossible de démarrer la génération"
         )
@@ -358,8 +448,10 @@ def generate_best_of():
                 input_path,
             )
 
-        with jobs_lock:
-            jobs.pop(job_id, None)
+        try:
+            job_path(job_id).unlink()
+        except OSError:
+            pass
 
         return jsonify({
             "error": "Impossible de démarrer la génération."
@@ -378,21 +470,18 @@ def job_status(job_id):
             "error": "Identifiant invalide."
         }), 400
 
-    with jobs_lock:
-        job = jobs.get(job_id)
+    job = read_job(job_id)
 
-        if job is None:
-            return jsonify({
-                "status": "unknown",
-                "message": (
-                    "Tâche introuvable. "
-                    "Le serveur a peut-être redémarré."
-                ),
-            }), 404
+    if job is None:
+        return jsonify({
+            "status": "unknown",
+            "message": (
+                "Tâche introuvable. "
+                "Le serveur a peut-être redémarré."
+            ),
+        }), 404
 
-        result = dict(job)
-
-    return jsonify(result), 200
+    return jsonify(job), 200
 
 
 # --------------------------------------------------
